@@ -956,8 +956,9 @@ async function raiseTick() {
   // 2.9.18 (24/11, Raphaël) : changements de prix UNIQUEMENT de 5h à 8h, jamais la journée — sauf un TEST demandé (à toute heure, comptes ouverts) — 2.9.19
   // 2.9.22 (25/11, Raphaël) : les prix se changent EN JOURNÉE (10h–19h), entre les publications DotB (le site retire les comptes
   // qui publient dans les 15 min), à un rythme calme ; plus jamais la nuit.
-  const inWindow = h >= 7 && h < 9; // 2.9.32 (28/11, Raphaël) : modifications de prix Vinted UNIQUEMENT de 7h à 9h (un test à la demande reste possible à toute heure)
-  const burst = inWindow; // 2.9.31 (28/11, Raphaël) : de 8h à 9h = gros passage rapide sur tous les comptes (DotB ne publie pas encore)
+  const inWindow = false; // 28/11 (Raphaël) : changements de prix Vinted EN PAUSE (attente de la modification de prix par l'API DotB). Pour réactiver : h >= 7 && h < 9
+  const _inWindowOff = h >= 7 && h < 9; // 2.9.32 (28/11, Raphaël) : modifications de prix Vinted UNIQUEMENT de 7h à 9h (un test à la demande reste possible à toute heure)
+  const burst = _inWindowOff; // 2.9.31 (28/11, Raphaël) : de 8h à 9h = gros passage rapide sur tous les comptes (DotB ne publie pas encore)
   const PASS_MS = (burst ? 55 : 20) * 60e3; // passage de 55 min max en rafale // 2.9.31 (28/11, Raphaël) : dès 8h (DotB ne publie qu'à partir de 9h) pour écouler la file de hausses
   // 2.9.21 : on attend que la fin de nuit ait rouvert les comptes (sinon on ouvrirait/fermerait en même temps qu'elle)
   if (nightRunning) return;
@@ -1484,6 +1485,43 @@ async function vintedPageCheck(p, c, sessionId, user) {
       save(); broadcast();
     }
   }
+  await hiddenCheck(p, c, sessionId, user).catch(() => {}); // attendu : la connexion CDP est fermée juste après
+}
+
+// ── 2.9.33 (28/11, Raphaël) : annonces masquées par Vinted (photos de mauvaise qualité…) ──
+// GB lit le dressing du compte (toutes les 2 h), repère les annonces masquées et les envoie au site, qui les retire puis les
+// reprogramme (quota normal). Le site garde un mode « observer » : il note seulement ce qu'il reçoit, sans rien faire.
+async function hiddenCheck(p, c, sessionId, user) {
+  if (!user || !user.id || !p.dotbAccountId) return;
+  if (p.hiddenAt && Date.now() - Date.parse(p.hiddenAt) < 2 * 3600e3) return;
+  const key = store.settings.gbKey, base = (store.settings.gbUrl || '').replace(/\/+$/, '');
+  if (!key || !base) return;
+  p.hiddenAt = new Date().toISOString(); save();
+  const w = await c.send('Runtime.evaluate', {
+    expression: `(async () => { const out = []; const flags = {}; let total = 0;
+      for (let pg = 1; pg <= 5; pg++) {
+        const r = await fetch('/api/v2/wardrobe/${user.id}/items?page=' + pg + '&per_page=96&order=relevance', { credentials: 'include', headers: { accept: 'application/json' } });
+        if (!r.ok) break; const j = await r.json(); const its = j.items || []; total += its.length;
+        for (const i of its) {
+          for (const k of Object.keys(i)) if (typeof i[k] === 'boolean' && i[k]) flags[k] = (flags[k] || 0) + 1;
+          if (i.is_hidden === true) out.push({ id: i.id, title: String(i.title || '').slice(0, 120) });
+        }
+        if (its.length < 96) break;
+      }
+      return { hidden: out, flags, total };
+    })()`,
+    awaitPromise: true, returnByValue: true,
+  }, sessionId, 45000).catch(() => null);
+  const v = w && w.result && w.result.value;
+  if (!v) return;
+  try {
+    await fetch(`${base}/api/gb/hidden-items`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+      body: JSON.stringify({ dotbAccountId: p.dotbAccountId, profil: pcode(p), hidden: v.hidden, flags: v.flags, total: v.total }),
+      signal: AbortSignal.timeout(20000),
+    });
+    if (v.hidden.length) log(`${pcode(p)} : ${v.hidden.length} annonce(s) masquée(s) repérée(s) sur Vinted, envoyées au site`, 'warn');
+  } catch { /* site injoignable : on réessaiera dans 2 h */ }
 }
 
 // ── IP et empreinte partagées entre comptes ───────────
