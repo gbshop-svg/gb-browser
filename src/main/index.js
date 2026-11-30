@@ -1730,6 +1730,9 @@ function gbAccountsPayload() {
       lastWarm: p.lastWarm || null, lastNightWarm: p.lastNightWarm || null,
       restrictions: (p.restrictions || []).length, lastRestriction: lastR ? lastR.at : null,
       notes: h.main || null,
+      // Étiquette « perso » (tag du profil) → le site range le compte dans le mode perso. dotbAccountId = lien avec la boutique du site.
+      perso: (p.tags || []).some((t) => String(t).trim().toLowerCase() === 'perso'),
+      dotbAccountId: p.dotbAccountId ? String(p.dotbAccountId) : null,
     };
   });
 }
