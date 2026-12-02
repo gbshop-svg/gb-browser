@@ -1448,6 +1448,11 @@ const ACTIONS = {
       planDay(p) && planDay(p) <= 7
         ? { label: 'Arrêter le plan de chauffe', icon: 'flame', run: () => gb.invoke('profile:warmPlan', p.id, false) }
         : { label: 'Lancer le plan de chauffe 7 jours', icon: 'flame', run: () => gb.invoke('profile:warmPlan', p.id, true) },
+      { label: 'Test hausse en masse DotB (à blanc, sans valider)', icon: 'bolt', run: async () => {
+        toast('Test hausse : DotB → Dressing → 20 articles → +10 % (rien n’est validé)…');
+        const r = await gb.invoke('dotb:bulkRaise', p.id, { percent: 10, count: 20, dryRun: true });
+        if (r && r.ok) toast('Test à blanc terminé, captures sur le Bureau (GB-diagnostic-DotB)', 'ok'); else toast((r && (r.error || (r.steps || []).slice(-2).join(' · '))) || 'Échec, voir captures sur le Bureau', 'err');
+      } },
       { label: 'Diagnostic DotB (capture pour Claude)', icon: 'info', run: async () => {
         const r = await gb.invoke('dotb:diagnose', p.id);
         if (r && r.ok) toast('Diagnostic enregistré sur le Bureau, dossier GB-diagnostic-DotB', 'ok'); else toast((r && r.error) || 'Erreur', 'err');

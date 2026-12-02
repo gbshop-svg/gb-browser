@@ -2670,6 +2670,21 @@ function setupIPC() {
 
   // Automatisations DotB
   handle('dotb:runAuto', (id) => runDotbAuto(id, { force: true }));
+  handle('dotb:bulkRaise', async (id, opts = {}) => {
+    const p = findProfile(id);
+    if (!p || !(await portAlive(portOf(p)))) return { ok: false, error: 'Ouvre le profil d’abord' };
+    const c = await CDP.forPort(portOf(p));
+    try {
+      const r = await dotbauto.bulkRaise(c, { percent: opts.percent || 10, count: opts.count || 20, dryRun: opts.dryRun !== false, log: (m) => log(`${pcode(p)} DotB hausse · ${m}`, 'info') });
+      const dir = path.join(app.getPath('desktop'), 'GB-diagnostic-DotB');
+      fs.mkdirSync(dir, { recursive: true });
+      const base = path.join(dir, `hausse-${pcode(p)}-${Date.now()}`);
+      fs.writeFileSync(base + '.json', JSON.stringify({ ok: r.ok, steps: r.steps }, null, 2));
+      (r.shots || []).forEach((s, i) => fs.writeFileSync(`${base}-${i}-${String(s.name).replace(/[^a-z0-9]+/gi, '_')}.png`, s.png));
+      shell.openPath(dir);
+      return { ok: r.ok, steps: r.steps };
+    } finally { c.close(); }
+  });
   handle('dotb:diagnose', async (id) => {
     const p = findProfile(id);
     if (!p || !(await portAlive(portOf(p)))) return { ok: false, error: 'Ouvre le profil d’abord' };

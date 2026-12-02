@@ -233,4 +233,109 @@ async function diagnose(cdp) {
   return { info, png: shot ? Buffer.from(shot.data, 'base64') : null };
 }
 
-module.exports = { cardJs, startAutomations, stopAutomations, diagnose, DOTB_PAGE, DOTB_EXT_ID };
+
+// ───────────────────────── Hausse de prix en masse (Dressing → Action en masse → Modifier le prix) ─────────────────────────
+// Reproduit les clics manuels : Dressing → cocher des articles → « Action en masse » → « Modifier le prix » →
+// « Augmenter » + % → « Arrondir à 10 centimes » → valider. dryRun = on s'arrête AVANT de valider.
+// Chaque étape est tracée + capture d'écran en cas de blocage (dossier renvoyé dans `shots`).
+const TXT = (re) => `(() => { const re = ${re}; const vis = (el) => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
+  const norm = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+  const els = [...document.querySelectorAll('button, a, [role=button], [role=menuitem], [role=tab], [role=option], label, li, span, div')].filter((e) => vis(e) && norm(e.innerText).length < 60 && re.test(norm(e.innerText)));
+  // le plus petit élément (le plus profond) qui porte le texte
+  els.sort((a, b) => norm(a.innerText).length - norm(b.innerText).length);
+  return els[0] || null; })`;
+
+async function bulkRaise(cdp, { percent = 10, count = 20, round = true, dryRun = true, log = () => {}, pageUrl } = {}) {
+  const steps = []; const shots = [];
+  const { sessionId } = await openDotbTab(cdp, pageUrl);
+  const h = new Human(cdp, sessionId);
+  const snap = async (name) => {
+    const r = await cdp.send('Page.captureScreenshot', { format: 'png' }, sessionId).catch(() => null);
+    if (r) shots.push({ name, png: Buffer.from(r.data, 'base64') });
+  };
+  const step = async (name, fn) => {
+    const ok = await fn().catch((e) => { steps.push(`${name} : erreur ${e.message}`); return false; });
+    steps.push(`${name} : ${ok ? 'ok' : 'ÉCHEC'}`); log(`${name} : ${ok ? 'ok' : 'ÉCHEC'}`);
+    if (!ok) {
+      await snap(name);
+      const seen = await h.eval(`(document.body.innerText || '').replace(/\\s+/g, ' ').slice(0, 500)`).catch(() => '');
+      steps.push(`page visible : ${seen}`);
+    }
+    return ok;
+  };
+  const fail = async () => ({ ok: false, steps, shots });
+  await waitFor(h, `document.querySelectorAll('button').length > 3`, 20000);
+  await sleep(1200);
+  // 1) Dressing (menu de gauche)
+  if (!(await step('Dressing', async () => {
+    const ok = await h.clickEl(TXT(/^(mon )?dressing$/i));
+    await sleep(2500);
+    return ok && (await waitFor(h, `document.querySelectorAll('input[type=checkbox], [role=checkbox]').length > 1`, 15000));
+  }))) return fail();
+  // 2) Cocher des articles (les premières cases, on saute une éventuelle case « tout sélectionner »)
+  let picked = 0;
+  if (!(await step(`Cocher ${count} articles`, async () => {
+    for (let i = 0; i < count; i++) {
+      const ok = await h.clickEl(`() => { const vis = (el) => el.getClientRects().length > 0;
+        const all = [...document.querySelectorAll('input[type=checkbox], [role=checkbox]')].filter(vis);
+        const cb = all.filter((c) => !(c.matches('input') ? c.checked : c.getAttribute('aria-checked') === 'true'));
+        return cb[0] || null; }`);
+      if (!ok) break;
+      picked++; await sleep(250 + Math.random() * 350);
+    }
+    steps.push(`${picked} case(s) cochée(s)`);
+    return picked > 0;
+  }))) return fail();
+  // 3) Action en masse
+  if (!(await step('Action en masse', async () => { const ok = await h.clickEl(TXT(/^actions? en masse/i)); await sleep(1200); return ok; }))) return fail();
+  // 4) Modifier le prix
+  if (!(await step('Modifier le prix', async () => { const ok = await h.clickEl(TXT(/^modifier (le )?prix/i)); await sleep(1500); return ok; }))) return fail();
+  // 5) Baisser → Augmenter (select natif, radio, onglet ou menu déroulant)
+  if (!(await step('Augmenter', async () => {
+    const native = await h.eval(`(() => { const s = [...document.querySelectorAll('select')].find((s) => [...s.options].some((o) => /augment|hausse/i.test(o.text)));
+      if (!s) return false; const o = [...s.options].find((o) => /augment|hausse/i.test(o.text));
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(s, o.value); s.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
+    if (native) return true;
+    if (await h.clickEl(TXT(/^(augmenter|hausse)/i))) { await sleep(600); return true; }
+    // menu déroulant affichant « Baisser » : on l'ouvre puis on choisit « Augmenter »
+    if (await h.clickEl(TXT(/^(baisser|baisse|diminuer)/i))) { await sleep(700); return await h.clickEl(TXT(/^(augmenter|hausse)/i)); }
+    return false;
+  }))) return fail();
+  // 6) Pourcentage
+  if (!(await step(`Pourcentage ${percent} %`, async () => {
+    const ok = await h.clickEl(`() => { const vis = (el) => el.getClientRects().length > 0;
+      const ins = [...document.querySelectorAll('[role=dialog] input, dialog input, input')].filter((i) => vis(i) && /number|text|^$/.test(i.type || '') && !i.disabled);
+      return ins.find((i) => /%|pourcent|percent|valeur|montant/i.test((i.placeholder || '') + (i.name || '') + (i.getAttribute('aria-label') || '') + ((i.closest('label,div') || {}).innerText || '').slice(0, 80))) || ins[ins.length - 1] || null; }`);
+    if (!ok) return false;
+    await h.key('a', 'KeyA', 65, '').catch(() => {});
+    await h.eval(`(() => { const a = document.activeElement; if (a && a.select) a.select(); })()`);
+    await h.type(String(percent));
+    await sleep(400);
+    return true;
+  }))) return fail();
+  // 7) Arrondir à 10 centimes
+  if (round && !(await step('Arrondir à 10 centimes', async () => {
+    const native = await h.eval(`(() => { for (const s of document.querySelectorAll('select')) { const o = [...s.options].find((o) => /10\\s*(c|cts|centimes)|0[,.]10/i.test(o.text));
+      if (o) { Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(s, o.value); s.dispatchEvent(new Event('change', { bubbles: true })); return true; } } return false; })()`);
+    if (native) return true;
+    // case à cocher / interrupteur « arrondir » : on ne clique que s'il n'est pas déjà actif
+    const state = await h.eval(`(() => { const re = /arrondi/i; const lab = [...document.querySelectorAll('label, div, span')].filter((e) => e.getClientRects().length && re.test(e.innerText || '') && (e.innerText || '').length < 120).sort((a, b) => a.innerText.length - b.innerText.length)[0];
+      if (!lab) return 'none'; const c = lab.querySelector('input[type=checkbox], [role=switch], [role=checkbox]') || (lab.parentElement && lab.parentElement.querySelector('input[type=checkbox], [role=switch], [role=checkbox]'));
+      if (!c) return 'label'; return (c.matches('input') ? c.checked : c.getAttribute('aria-checked') === 'true') ? 'on' : 'off'; })()`);
+    if (state === 'on') return true;
+    if (state === 'none') return false;
+    if (state === 'off' && await h.clickEl(`() => { const lab = [...document.querySelectorAll('label, div, span')].filter((e) => e.getClientRects().length && /arrondi/i.test(e.innerText || '') && (e.innerText || '').length < 120).sort((a, b) => a.innerText.length - b.innerText.length)[0];
+        return lab && (lab.querySelector('input[type=checkbox], [role=switch], [role=checkbox]') || (lab.parentElement && lab.parentElement.querySelector('input[type=checkbox], [role=switch], [role=checkbox]'))); }`)) return true;
+    // dernier recours : le texte « 10 centimes » est une option cliquable
+    await h.clickEl(TXT(/arrondi/i)); await sleep(600);
+    return await h.clickEl(TXT(/^(10\s*(c|cts|centimes)|0[,.]10)/i));
+  }))) return fail();
+  await snap('formulaire rempli');
+  if (dryRun) { steps.push('MODE À BLANC : formulaire rempli, non validé (page laissée ouverte)'); return { ok: true, dryRun: true, picked, steps, shots }; }
+  // 8) Valider
+  if (!(await step('Valider', async () => { const ok = await h.clickEl(TXT(/^(valider|appliquer|confirmer|enregistrer|modifier)$/i)); await sleep(2500); return ok; }))) return fail();
+  await snap('après validation');
+  return { ok: true, picked, steps, shots };
+}
+
+module.exports = { bulkRaise, cardJs, startAutomations, stopAutomations, diagnose, DOTB_PAGE, DOTB_EXT_ID };
