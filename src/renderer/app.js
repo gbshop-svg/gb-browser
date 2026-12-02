@@ -1453,6 +1453,11 @@ const ACTIONS = {
         const r = await gb.invoke('dotb:bulkRaise', p.id, { percent: 10, count: 4, dryRun: true });
         if (r && r.ok) toast('Test à blanc terminé, captures sur le Bureau (GB-diagnostic-DotB)', 'ok'); else toast((r && (r.error || (r.steps || []).slice(-2).join(' · '))) || 'Échec, voir captures sur le Bureau', 'err');
       } },
+      { label: 'Hausse en masse DotB RÉELLE (4 articles, +10 %)', icon: 'bolt', run: async () => {
+        if (!confirm('Valider pour de vrai +10 % (arrondi 10 centimes) sur 4 articles de ce compte ?')) return;
+        const r = await gb.invoke('dotb:bulkRaise', p.id, { percent: 10, count: 4, dryRun: false });
+        if (r && r.ok) toast('Hausse validée, captures sur le Bureau (GB-diagnostic-DotB)', 'ok'); else toast((r && (r.error || (r.steps || []).slice(-2).join(' · '))) || 'Échec, voir captures sur le Bureau', 'err');
+      } },
       { label: 'Diagnostic DotB (capture pour Claude)', icon: 'info', run: async () => {
         const r = await gb.invoke('dotb:diagnose', p.id);
         if (r && r.ok) toast('Diagnostic enregistré sur le Bureau, dossier GB-diagnostic-DotB', 'ok'); else toast((r && r.error) || 'Erreur', 'err');
