@@ -193,6 +193,7 @@ async function startAutomations(cdp, { keys = ['likes', 'agent', 'orders', 'brid
     results[card.key] = clicked ? 'démarré' : state;
     await sleep(800);
   }
+  await closeBlankTabs(cdp);
   return results;
 }
 
@@ -245,7 +246,21 @@ const TXT = (re) => `(() => { const re = ${re}; const vis = (el) => el.getClient
   els.sort((a, b) => norm(a.innerText).length - norm(b.innerText).length);
   return els[0] || null; })`;
 
-async function bulkRaise(cdp, { percent = 10, count = 20, round = true, dryRun = true, log = () => {}, pageUrl } = {}) {
+
+// Ferme les onglets about:blank inutiles (ouverts « pour rien »)
+async function closeBlankTabs(cdp) {
+  try {
+    const { targetInfos } = await cdp.send('Target.getTargets');
+    for (const t of targetInfos.filter((x) => x.type === 'page' && (x.url === 'about:blank' || x.url === ''))) {
+      await cdp.send('Target.closeTarget', { targetId: t.targetId }).catch(() => {});
+    }
+  } catch { /* ignore */ }
+}
+
+async function bulkRaise(cdp, { percent = 10, count = 20, round = true, dryRun = true, search = '', log = () => {}, pageUrl } = {}) {
+  try { return await bulkRaiseInner(cdp, { percent, count, round, dryRun, search, log, pageUrl }); } finally { await closeBlankTabs(cdp); }
+}
+async function bulkRaiseInner(cdp, { percent, count, round, dryRun, search, log, pageUrl }) {
   const steps = []; const shots = [];
   const { sessionId } = await openDotbTab(cdp, pageUrl);
   const h = new Human(cdp, sessionId);
@@ -255,7 +270,11 @@ async function bulkRaise(cdp, { percent = 10, count = 20, round = true, dryRun =
   };
   const step = async (name, fn) => {
     const ok = await fn().catch((e) => { steps.push(`${name} : erreur ${e.message}`); return false; });
-    steps.push(`${name} : ${ok ? 'ok' : 'ÉCHEC'}`); log(`${name} : ${ok ? 'ok' : 'ÉCHEC'}`);
+    steps.push(`${name} : ${ok ? 'ok' : 'ÉCHEC'}`); if (!ok && /arrondi/i.test(name)) {
+      const d = await h.eval(`(() => ({ selects: [...document.querySelectorAll('select')].map((s) => [...s.options].map((o) => o.text)), btns: [...document.querySelectorAll('[role=dialog] button, [role=dialog] [role=combobox], [role=dialog] label, [role=dialog] input')].map((b) => (b.tagName + ':' + (b.innerText || b.value || b.placeholder || '')).slice(0, 50)), dlg: ((document.querySelector('[role=dialog]') || {}).innerText || '').slice(0, 600) }))()`).catch(() => null);
+      steps.push('formulaire : ' + JSON.stringify(d));
+    }
+    log(`${name} : ${ok ? 'ok' : 'ÉCHEC'}`);
     if (!ok) {
       await snap(name);
       const seen = await h.eval(`(document.body.innerText || '').replace(/\\s+/g, ' ').slice(0, 500)`).catch(() => '');
@@ -272,6 +291,28 @@ async function bulkRaise(cdp, { percent = 10, count = 20, round = true, dryRun =
     await sleep(2500);
     return ok && (await waitFor(h, `document.querySelectorAll('input[type=checkbox], [role=checkbox]').length > 1`, 15000));
   }))) return fail();
+  // 1b) 250 articles par page (réglage mémorisé par DotB) — sans bloquer si l'option n'existe pas
+  await step('250 par page', async () => {
+    const native = await h.eval(`(() => { for (const s of document.querySelectorAll('select')) { const o = [...s.options].find((o) => /^\\s*250\\b/.test(o.text));
+      if (o) { if (s.value === o.value) return true; Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(s, o.value); s.dispatchEvent(new Event('change', { bubbles: true })); return true; } } return false; })()`);
+    if (native) { await sleep(2500); return true; }
+    const cur = await h.eval(`(() => { const e = [...document.querySelectorAll('button, [role=combobox]')].find((b) => b.getClientRects().length && /^\\s*(10|20|25|30|50|100|250|500)\\s*(\\/|par|per|articles)?/i.test(b.innerText || '') && (b.innerText || '').length < 30); return e ? e.innerText.trim() : ''; })()`);
+    if (/^250\b/.test(cur)) return true;
+    if (!(await h.clickEl(`() => [...document.querySelectorAll('button, [role=combobox]')].find((b) => b.getClientRects().length && /^\\s*(10|20|25|30|50|100|250|500)\\s*(\\/|par|per|articles)?/i.test(b.innerText || '') && (b.innerText || '').length < 30)`))) return false;
+    await sleep(700);
+    const ok = await h.clickEl(TXT(/^250\b/));
+    await sleep(2500);
+    return ok;
+  });
+  if (search) {
+    await step(`Recherche titre « ${search} »`, async () => {
+      const ok = await h.clickEl(`() => [...document.querySelectorAll('input')].find((i) => i.getClientRects().length && /recherch|titre|search/i.test((i.placeholder || '') + (i.getAttribute('aria-label') || '')))`);
+      if (!ok) return false;
+      await h.eval(`(() => { const a = document.activeElement; if (a && a.select) a.select(); })()`);
+      await h.type(search); await h.enter(); await sleep(2500);
+      return true;
+    });
+  }
   // 2) Cocher des articles (les premières cases, on saute une éventuelle case « tout sélectionner »)
   let picked = 0;
   if (!(await step(`Cocher ${count} articles`, async () => {
@@ -326,6 +367,13 @@ async function bulkRaise(cdp, { percent = 10, count = 20, round = true, dryRun =
     if (state === 'none') return false;
     if (state === 'off' && await h.clickEl(`() => { const lab = [...document.querySelectorAll('label, div, span')].filter((e) => e.getClientRects().length && /arrondi/i.test(e.innerText || '') && (e.innerText || '').length < 120).sort((a, b) => a.innerText.length - b.innerText.length)[0];
         return lab && (lab.querySelector('input[type=checkbox], [role=switch], [role=checkbox]') || (lab.parentElement && lab.parentElement.querySelector('input[type=checkbox], [role=switch], [role=checkbox]'))); }`)) return true;
+    // liste déroulante personnalisée : on ouvre le bouton le plus proche du libellé « Arrondi » puis on choisit « 10 centimes »
+    const opened = await h.clickEl(`() => { const lab = [...document.querySelectorAll('label, div, span, p')].filter((e) => e.getClientRects().length && /arrondi/i.test(e.innerText || '') && (e.innerText || '').length < 160).sort((a, b) => a.innerText.length - b.innerText.length)[0];
+      if (!lab) return null; let n = lab; for (let i = 0; i < 4 && n; i++, n = n.parentElement) { const b = n.querySelector('button, [role=combobox], [role=radio], [role=switch], input[type=radio]'); if (b && b !== lab) return b; } return null; }`);
+    if (opened) {
+      await sleep(700);
+      if (await h.clickEl(TXT(/(^|\s)(10\s*(c|cts|centimes?)|0[,.]10\s*€?)(\s|$)/i))) return true;
+    }
     // dernier recours : le texte « 10 centimes » est une option cliquable
     await h.clickEl(TXT(/arrondi/i)); await sleep(600);
     return await h.clickEl(TXT(/^(10\s*(c|cts|centimes)|0[,.]10)/i));
