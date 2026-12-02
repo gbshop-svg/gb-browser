@@ -313,19 +313,29 @@ async function bulkRaiseInner(cdp, { percent, count, round, dryRun, search, log,
       return true;
     });
   }
-  // 2) Cocher des articles (les premières cases, on saute une éventuelle case « tout sélectionner »)
+  // 2) Cocher des articles : UNIQUEMENT les cases des lignes (jamais la case « tout sélectionner » de l'en-tête),
+  // jamais plus de 100 (limite DotB), et on vérifie le compteur « N selected » affiché par DotB.
+  count = Math.max(1, Math.min(100, Number(count) || 20));
+  const ROWS = `(() => { const vis = (el) => el.getClientRects().length > 0;
+    return [...document.querySelectorAll('input[type=checkbox], [role=checkbox]')].filter((c) => vis(c)
+      && !c.closest('thead, [role=columnheader], [role=dialog], nav, aside')
+      && c.closest('tr, [role=row], li') && !c.closest('tr, [role=row]')?.querySelector('th, [role=columnheader]')); })()`;
+  const selectedCount = `(() => { const m = (document.body.innerText || '').match(/(\\d+)\\s*(selected|sélectionn)/i); return m ? +m[1] : 0; })()`;
   let picked = 0;
   if (!(await step(`Cocher ${count} articles`, async () => {
-    for (let i = 0; i < count; i++) {
-      const ok = await h.clickEl(`() => { const vis = (el) => el.getClientRects().length > 0;
-        const all = [...document.querySelectorAll('input[type=checkbox], [role=checkbox]')].filter(vis);
-        const cb = all.filter((c) => !(c.matches('input') ? c.checked : c.getAttribute('aria-checked') === 'true'));
-        return cb[0] || null; }`);
-      if (!ok) break;
-      picked++; await sleep(250 + Math.random() * 350);
+    // on décoche d'abord une éventuelle sélection existante (au cas où « tout » serait coché)
+    if ((await h.eval(selectedCount)) > count) {
+      await h.clickEl(`() => [...document.querySelectorAll('thead input[type=checkbox], [role=columnheader] [role=checkbox], thead [role=checkbox]')][0] || null`);
+      await sleep(600);
     }
-    steps.push(`${picked} case(s) cochée(s)`);
-    return picked > 0;
+    for (let i = 0; i < count + 30 && picked < count; i++) {
+      const ok = await h.clickEl(`() => { const c = ${ROWS}.find((c) => !(c.matches('input') ? c.checked : c.getAttribute('aria-checked') === 'true')); return c || null; }`);
+      if (!ok) break;
+      picked++; await sleep(120 + Math.random() * 220);
+    }
+    const n = await h.eval(selectedCount);
+    steps.push(`${picked} clic(s), DotB affiche ${n} sélectionné(s)`);
+    return picked > 0 && (n === 0 || n === picked);
   }))) return fail();
   // 3) Action en masse
   if (!(await step('Action en masse', async () => { const ok = await h.clickEl(TXT(/^actions? en masse/i)); await sleep(1200); return ok; }))) return fail();
