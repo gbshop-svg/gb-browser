@@ -447,6 +447,7 @@ async function vintedLookItem(h, log, { canFav }) {
 async function vintedDeep(h, log, intensity = 'court') {
   const searches = intensity === 'long' ? ri(3, 4) : intensity === 'normal' ? ri(2, 3) : ri(2, 2);
   let favs = 0;
+  const favCap = intensity === 'long' ? 4 : intensity === 'normal' ? 2 : 1; // 02/12 : plus de favoris quand la chauffe monte en puissance
   log('Vinted : fil d’accueil');
   await h.goto('https://www.vinted.fr/');
   await h.acceptConsent();
@@ -454,7 +455,7 @@ async function vintedDeep(h, log, intensity = 'court') {
   await h.scroll(ri(3, 6));
   await h.wander(ri(1, 3));
   // 1 annonce du fil d'accueil
-  if (await h.clickEl(VINTED_ITEM)) { if (await vintedLookItem(h, log, { canFav: favs < 1 })) favs++; }
+  if (await h.clickEl(VINTED_ITEM)) { if (await vintedLookItem(h, log, { canFav: favs < favCap })) favs++; }
   for (const q of shuffle(VINTED_Q).slice(0, searches)) {
     h.check();
     log(`Vinted : recherche « ${q} »`);
@@ -486,7 +487,7 @@ async function vintedDeep(h, log, intensity = 'court') {
     const listUrl = await h.url();
     for (let v = 0, n = ri(2, 4); v < n; v++) {
       if (!(await h.clickEl(VINTED_ITEM))) break;
-      if (await vintedLookItem(h, log, { canFav: favs < 1 })) favs++;
+      if (await vintedLookItem(h, log, { canFav: favs < favCap })) favs++;
       if (VINTED_ITEM_PAGE.test(await h.url()) || !(await h.url()).startsWith(listUrl.split('?')[0])) {
         await h.send('Page.navigate', { url: listUrl }).catch(() => {});
         await h.waitLoad();
