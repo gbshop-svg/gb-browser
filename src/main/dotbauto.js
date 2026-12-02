@@ -361,14 +361,19 @@ async function bulkRaiseInner(cdp, { percent, count, round, dryRun, search, titl
     const rowsJs = `(() => ${ROWS})()`;
     const nRows = await h.eval(`${ROWS}.length`);
     steps.push(`${nRows} ligne(s) visibles`);
+    // lignes éligibles : on écarte les articles vendus / réservés / masqués / brouillons / supprimés (DotB ne propose alors pas « Modifier le prix »)
+    const okRows = await h.eval(`(() => { const bad = /vendu|\\bsold\\b|r[ée]serv|masqu|hidden|brouillon|draft|supprim|deleted|expir/i;
+      return ${ROWS}.map((c) => !bad.test(((c.closest('tr, [role=row], li') || {}).innerText || ''))); })()`) || [];
+    const okIdx = new Set(okRows.map((v, i) => (v ? i : -1)).filter((i) => i >= 0));
+    steps.push(`${nRows - okIdx.size} ligne(s) écartée(s) (vendu/réservé/masqué…)`);
     let idxs = [];
     if (wanted.length) {
       const found = await h.eval(`(() => { const w = ${JSON.stringify(wanted)}; const rows = ${ROWS};
         return w.map((t) => rows.findIndex((c) => ((c.closest('tr, [role=row], li') || {}).innerText || '').toLowerCase().replace(/\\s+/g, ' ').includes(t))); })()`);
-      idxs = [...new Set((found || []).filter((i) => i >= 0))];
+      idxs = [...new Set((found || []).filter((i) => i >= 0 && okIdx.has(i)))];
       steps.push(`titres retrouvés : ${idxs.length}/${wanted.length}`);
     } else {
-      const pool = Array.from({ length: nRows }, (_, i) => i);
+      const pool = Array.from({ length: nRows }, (_, i) => i).filter((i) => okIdx.has(i));
       for (let i = pool.length - 1; i > 0; i--) { const j2 = Math.floor(Math.random() * (i + 1)); [pool[i], pool[j2]] = [pool[j2], pool[i]]; }
       idxs = pool.slice(0, Math.min(count, 100));
     }
