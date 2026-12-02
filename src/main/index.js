@@ -1680,7 +1680,18 @@ async function purgeRam(id) {
     }
   } finally { c.close(); }
 }
-async function purgeAll() { for (const id of openSet) if (!busy.has(id)) await purgeRam(id).catch(() => {}); }
+async function purgeAll() {
+  for (const id of openSet) {
+    if (busy.has(id)) continue;
+    await purgeRam(id).catch(() => {});
+    // 2.9.40 : fermeture des onglets inutiles (vides, nouvel onglet, doublons), jamais DotB / Vinted / SHEIN
+    const p = findProfile(id);
+    if (p && (await portAlive(portOf(p)).catch(() => false))) {
+      const c = await CDP.forPort(portOf(p)).catch(() => null);
+      if (c) { try { const n = await dotbauto.cleanTabs(c); if (n) log(`${pcode(p)} : ${n} onglet(s) inutile(s) fermé(s) (RAM)`); } finally { c.close(); } }
+    }
+  }
+}
 
 // ── Mise à jour automatique (GitHub Releases) ─────────
 let updater = null;

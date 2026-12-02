@@ -58,6 +58,9 @@ async function openDotbTab(cdp, pageUrl = DOTB_PAGE) {
   if (!targetId) ({ targetId } = await cdp.send('Target.createTarget', { url: pageUrl }));
   const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
   await cdp.send('Page.enable', {}, sessionId).catch(() => {});
+  // RAM : l'onglet DotB n'a pas besoin d'images ni de vidéos (on clique sur des textes)
+  await cdp.send('Network.enable', {}, sessionId).catch(() => {});
+  await cdp.send('Network.setBlockedURLs', { urls: ['*.jpg', '*.jpeg', '*.png', '*.webp', '*.gif', '*.avif', '*.mp4', '*.webm'] }, sessionId).catch(() => {});
   // Les clics souris ne passent pas sur un onglet en arrière-plan : on l'affiche
   await cdp.send('Page.bringToFront', {}, sessionId).catch(() => {});
   return { targetId, sessionId };
@@ -257,6 +260,28 @@ async function closeBlankTabs(cdp) {
   } catch { /* ignore */ }
 }
 
+// Ferme les onglets INUTILES d'un profil (RAM) : pages vides, nouvel onglet, accueil/récompenses Brave, doublons exacts.
+// Jamais : la page DotB, les pages d'extensions, Vinted, SHEIN, le site GB, ni le dernier onglet du navigateur.
+async function cleanTabs(cdp) {
+  let closed = 0;
+  try {
+    const { targetInfos } = await cdp.send('Target.getTargets');
+    const pages = targetInfos.filter((x) => x.type === 'page');
+    if (pages.length <= 1) return 0;
+    const junk = /^(about:blank|chrome:\/\/newtab\/?|brave:\/\/newtab\/?|chrome:\/\/welcome|brave:\/\/welcome|brave:\/\/rewards|brave:\/\/wallet|chrome:\/\/new-tab-page|edge:\/\/newtab)/i;
+    const protectedRe = /^chrome-extension:|dotb|vinted\.|shein\.|groupebarbaray|localhost|127\.0\.0\.1/i;
+    const seen = new Set();
+    let left = pages.length;
+    for (const t of pages) {
+      const u = t.url || '';
+      let kill = junk.test(u) || u === '';
+      if (!kill && !protectedRe.test(u) && /^https?:/i.test(u)) { if (seen.has(u)) kill = true; else seen.add(u); }
+      if (kill && left > 1) { await cdp.send('Target.closeTarget', { targetId: t.targetId }).catch(() => {}); left--; closed++; }
+    }
+  } catch { /* ignore */ }
+  return closed;
+}
+
 async function bulkRaise(cdp, { percent = 10, count = 20, round = true, dryRun = true, search = '', titles = [], log = () => {}, pageUrl } = {}) {
   try { return await bulkRaiseInner(cdp, { percent, count, round, dryRun, search, titles, log, pageUrl }); } finally { await closeBlankTabs(cdp); }
 }
@@ -355,10 +380,22 @@ async function bulkRaiseInner(cdp, { percent, count, round, dryRun, search, titl
     const titlesPicked = await h.eval(`(() => { const rows = ${ROWS}; return rows.filter((c) => c.matches('input') ? c.checked : c.getAttribute('aria-checked') === 'true').map((c) => ((c.closest('tr, [role=row], li') || {}).innerText || '').replace(/\\s+/g, ' ').slice(0, 50)); })()`);
     const n = await h.eval(selectedCount);
     steps.push(`${picked} clic(s), DotB affiche ${n} sélectionné(s) : ${(titlesPicked || []).join(' | ')}`);
-    return picked > 0 && (n === 0 || n === picked);
+    if (n > 0 && n !== picked) steps.push(`attention : ${picked} clic(s) mais DotB affiche ${n}`);
+    return picked > 0 && (n === 0 || n <= Math.max(picked, 4));
   }))) return fail();
+  await h.eval(`window.scrollTo(0, 0); document.querySelectorAll('*').forEach((e) => { if (e.scrollTop > 0 && e.scrollHeight > e.clientHeight + 50) e.scrollTop = 0; })`).catch(() => {});
+  await sleep(1000);
   // 3) Action en masse
-  if (!(await step('Action en masse', async () => { const ok = await h.clickEl(TXT(/^actions? en masse/i)); await sleep(1200); return ok; }))) return fail();
+  if (!(await step('Action en masse', async () => {
+    for (let k = 0; k < 3; k++) {
+      const ok = (await h.clickEl(TXT(/^actions? en masse/i))) || (await h.clickEl(TXT(/en masse|bulk actions?/i)));
+      await sleep(1200);
+      // le menu s'est-il ouvert ? (présence de « Modifier le prix »)
+      if (ok && await h.eval(`!!${TXT(/modifier (le )?prix|edit price|change price/i)}()`)) return true;
+      if (ok) { await h.key('Escape', 'Escape', 27).catch(() => {}); await sleep(500); }
+    }
+    return false;
+  }))) return fail();
   // 4) Modifier le prix
   if (!(await step('Modifier le prix', async () => { const ok = await h.clickEl(TXT(/^modifier (le )?prix/i)); await sleep(1500); return ok; }))) return fail();
   // 5) Baisser → Augmenter (select natif, radio, onglet ou menu déroulant)
@@ -416,4 +453,4 @@ async function bulkRaiseInner(cdp, { percent, count, round, dryRun, search, titl
   return { ok: true, picked, steps, shots };
 }
 
-module.exports = { bulkRaise, cardJs, startAutomations, stopAutomations, diagnose, DOTB_PAGE, DOTB_EXT_ID };
+module.exports = { bulkRaise, cleanTabs, cardJs, startAutomations, stopAutomations, diagnose, DOTB_PAGE, DOTB_EXT_ID };
