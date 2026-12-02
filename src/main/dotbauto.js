@@ -257,10 +257,10 @@ async function closeBlankTabs(cdp) {
   } catch { /* ignore */ }
 }
 
-async function bulkRaise(cdp, { percent = 10, count = 20, round = true, dryRun = true, search = '', log = () => {}, pageUrl } = {}) {
-  try { return await bulkRaiseInner(cdp, { percent, count, round, dryRun, search, log, pageUrl }); } finally { await closeBlankTabs(cdp); }
+async function bulkRaise(cdp, { percent = 10, count = 20, round = true, dryRun = true, search = '', titles = [], log = () => {}, pageUrl } = {}) {
+  try { return await bulkRaiseInner(cdp, { percent, count, round, dryRun, search, titles, log, pageUrl }); } finally { await closeBlankTabs(cdp); }
 }
-async function bulkRaiseInner(cdp, { percent, count, round, dryRun, search, log, pageUrl }) {
+async function bulkRaiseInner(cdp, { percent, count, round, dryRun, search, titles, log, pageUrl }) {
   const steps = []; const shots = [];
   const { sessionId } = await openDotbTab(cdp, pageUrl);
   const h = new Human(cdp, sessionId);
@@ -322,19 +322,39 @@ async function bulkRaiseInner(cdp, { percent, count, round, dryRun, search, log,
       && c.closest('tr, [role=row], li') && !c.closest('tr, [role=row]')?.querySelector('th, [role=columnheader]')); })()`;
   const selectedCount = `(() => { const m = (document.body.innerText || '').match(/(\\d+)\\s*(selected|sélectionn)/i); return m ? +m[1] : 0; })()`;
   let picked = 0;
-  if (!(await step(`Cocher ${count} articles`, async () => {
-    // on décoche d'abord une éventuelle sélection existante (au cas où « tout » serait coché)
-    if ((await h.eval(selectedCount)) > count) {
-      await h.clickEl(`() => [...document.querySelectorAll('thead input[type=checkbox], [role=columnheader] [role=checkbox], thead [role=checkbox]')][0] || null`);
-      await sleep(600);
+  // Sélection PRÉCISE : soit des titres donnés (articles vus à augmenter), soit N lignes tirées au hasard (jamais consécutives).
+  const label = titles && titles.length ? `${titles.length} article(s) par titre` : `${count} article(s) au hasard`;
+  if (!(await step(`Cocher ${label}`, async () => {
+    // décocher une éventuelle sélection existante (case de l'en-tête ou lignes déjà cochées)
+    if ((await h.eval(selectedCount)) > 0) {
+      for (let k = 0; k < 2 && (await h.eval(selectedCount)) > 0; k++) {
+        await h.clickEl(`() => [...document.querySelectorAll('thead input[type=checkbox], [role=columnheader] [role=checkbox], thead [role=checkbox]')][0] || null`);
+        await sleep(700);
+      }
     }
-    for (let i = 0; i < count + 30 && picked < count; i++) {
-      const ok = await h.clickEl(`() => { const c = ${ROWS}.find((c) => !(c.matches('input') ? c.checked : c.getAttribute('aria-checked') === 'true')); return c || null; }`);
-      if (!ok) break;
-      picked++; await sleep(120 + Math.random() * 220);
+    const wanted = (titles || []).map((t) => String(t).toLowerCase().replace(/\s+/g, ' ').trim().slice(0, 40)).filter(Boolean);
+    const rowsJs = `(() => ${ROWS})()`;
+    const nRows = await h.eval(`${ROWS}.length`);
+    steps.push(`${nRows} ligne(s) visibles`);
+    let idxs = [];
+    if (wanted.length) {
+      const found = await h.eval(`(() => { const w = ${JSON.stringify(wanted)}; const rows = ${ROWS};
+        return w.map((t) => rows.findIndex((c) => ((c.closest('tr, [role=row], li') || {}).innerText || '').toLowerCase().replace(/\\s+/g, ' ').includes(t))); })()`);
+      idxs = [...new Set((found || []).filter((i) => i >= 0))];
+      steps.push(`titres retrouvés : ${idxs.length}/${wanted.length}`);
+    } else {
+      const pool = Array.from({ length: nRows }, (_, i) => i);
+      for (let i = pool.length - 1; i > 0; i--) { const j2 = Math.floor(Math.random() * (i + 1)); [pool[i], pool[j2]] = [pool[j2], pool[i]]; }
+      idxs = pool.slice(0, Math.min(count, 100));
     }
+    idxs = idxs.slice(0, 100);
+    for (const i of idxs) {
+      const ok = await h.clickEl(`() => { const c = ${ROWS}[${i}]; if (!c) return null; if (c.matches('input') ? c.checked : c.getAttribute('aria-checked') === 'true') return null; c.scrollIntoView({ block: 'center' }); return c; }`);
+      if (ok) { picked++; await sleep(500 + Math.random() * 900); }
+    }
+    const titlesPicked = await h.eval(`(() => { const rows = ${ROWS}; return rows.filter((c) => c.matches('input') ? c.checked : c.getAttribute('aria-checked') === 'true').map((c) => ((c.closest('tr, [role=row], li') || {}).innerText || '').replace(/\\s+/g, ' ').slice(0, 50)); })()`);
     const n = await h.eval(selectedCount);
-    steps.push(`${picked} clic(s), DotB affiche ${n} sélectionné(s)`);
+    steps.push(`${picked} clic(s), DotB affiche ${n} sélectionné(s) : ${(titlesPicked || []).join(' | ')}`);
     return picked > 0 && (n === 0 || n === picked);
   }))) return fail();
   // 3) Action en masse

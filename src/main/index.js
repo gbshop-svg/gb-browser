@@ -2675,7 +2675,14 @@ function setupIPC() {
     if (!p || !(await portAlive(portOf(p)))) return { ok: false, error: 'Ouvre le profil d’abord' };
     const c = await CDP.forPort(portOf(p));
     try {
-      const r = await dotbauto.bulkRaise(c, { percent: opts.percent || 10, count: opts.count || 20, dryRun: opts.dryRun !== false, log: (m) => log(`${pcode(p)} DotB hausse · ${m}`, 'info') });
+      // articles « vus à augmenter » pour ce compte (file de hausses du site) ; sinon tirage au hasard
+      let titles = [];
+      try {
+        const key = store.settings.gbKey, base0 = (store.settings.gbUrl || '').replace(/\/+$/, '');
+        const rs = await fetch(`${base0}/api/gb/price-raises`, { headers: { Authorization: `Bearer ${key}` } });
+        if (rs.ok) { const { raises = [] } = await rs.json(); titles = raises.filter((x) => p.dotbAccountId && String(x.dotbAccountId) === String(p.dotbAccountId)).map((x) => x.title).filter(Boolean).slice(0, opts.count || 4); }
+      } catch { /* pas de file : hasard */ }
+      const r = await dotbauto.bulkRaise(c, { percent: opts.percent || 10, count: opts.count || 4, titles, dryRun: opts.dryRun !== false, log: (m) => log(`${pcode(p)} DotB hausse · ${m}`, 'info') });
       const dir = path.join(app.getPath('desktop'), 'GB-diagnostic-DotB');
       fs.mkdirSync(dir, { recursive: true });
       const base = path.join(dir, `hausse-${pcode(p)}-${Date.now()}`);
