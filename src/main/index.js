@@ -434,6 +434,9 @@ function prepareSession(p, locale) {
 
 const headlessIds = new Set(); // lancements invisibles (import, vérification) : jamais rouverts au démarrage
 const noDotbSessions = new Set(); // profils ouverts par le warm : sans DotB (sinon DotB et le warm se gênent)
+// 2.9.45 : petit message dans le journal pendant l'attente entre deux lancements
+function busyNote(msg) { try { log(msg, 'info'); } catch {} }
+
 async function openProfile(id, { force = false, url = null, headless = false, noDotb = false } = {}) {
   const p = findProfile(id);
   if (!p) return { ok: false, error: 'Profil introuvable' };
@@ -2757,7 +2760,8 @@ function setupIPC() {
     for (const id of ids) {
       const r = await openProfile(id, opts);
       if (!r.ok) errors.push(r.error);
-      if (ids.length > 1) await sleep(800);
+      // 2.9.45 (Raphaël : « un petit délai au lancement des profils pour pas cramer le VPS ») : 20 s entre deux profils
+      if (ids.length > 1 && id !== ids[ids.length - 1]) { busyNote(`Prochain profil dans 20 s…`); await sleep(20000); }
     }
     return { ok: errors.length === 0, errors };
   });
@@ -2767,7 +2771,7 @@ function setupIPC() {
     for (const id of ids) {
       const r = await openProfile(id);
       if (!r.ok) errors.push(r.error);
-      await sleep(1200);
+      if (id !== ids[ids.length - 1]) { busyNote(`Prochain profil dans 20 s…`); await sleep(20000); }
     }
     if (ids.length) log(`Lancer READY : ${ids.length} profil(s)`, 'info');
     return { ok: errors.length === 0, count: ids.length, errors };
