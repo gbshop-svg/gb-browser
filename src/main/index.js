@@ -864,7 +864,13 @@ async function warmProfile(id, { intensity: forced, closeAfter = false, focus = 
 // ── Warm planifié + plan de chauffe 7 jours ───────────
 const PLAN_DAYS = 7;
 const PLAN_INTENSITY = ['court', 'court', 'normal', 'normal', 'normal', 'long', 'long'];
-const today = () => new Date().toISOString().slice(0, 10);
+// 2.9.46 (14/12, Raphaël : « il est 00h15 et ça ouvre les profils ») — le VPS est à l'heure UTC : toutes les heures
+// (mode nuit, redémarrage, compte rendu) et la date du jour sont calculées à l'heure de PARIS, quelle que soit la machine.
+const parisNow = (d = new Date()) => {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('fr-FR', { timeZone: 'Europe/Paris', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(d).map((x) => [x.type, x.value]));
+  return { h: Number(p.hour) % 24, m: Number(p.minute), ymd: `${p.year}-${p.month}-${p.day}` };
+};
+const today = () => parisNow().ymd;
 function planDay(p) {
   if (!p.warmPlan) return null;
   const d = Math.floor((Date.now() - Date.parse(p.warmPlan.start)) / 864e5) + 1;
@@ -935,7 +941,7 @@ async function reopenAfterBoot() {
 const NIGHT_FROM = 0, NIGHT_TO = 4; // 2.9.20 (24/11) : comptes rouverts à 4h (hausses de prix 4h–7h, DotB en pause)
 const sourcingProfile = () => store.profiles.find((p) => p.sourcing && !p.closedByVinted);
 const nightOn = () => store.settings.nightShein !== false && !!sourcingProfile();
-const inNight = () => { const h = new Date().getHours(); return h >= NIGHT_FROM && h < NIGHT_TO; };
+const inNight = () => { const h = parisNow().h; return h >= NIGHT_FROM && h < NIGHT_TO; };
 let nightRunning = false;
 
 async function nightStart() {
@@ -987,7 +993,7 @@ const localDay = () => { const n = new Date(); return `${n.getFullYear()}-${Stri
 let nightWarmBusy = false;
 async function nightWarmTick() {
   if (nightWarmBusy || nightRunning) return;
-  const n = new Date(), h = n.getHours(), m = n.getMinutes();
+  const { h, m } = parisNow();
   if (!((h === 0 && m >= 5) || (h === 1 && m < 50))) return;
   const key = localDay();
   const ids = [...new Set([...(store.nightClosed || []), ...store.profiles.filter((p) => p.autoWarm || (planDay(p) && planDay(p) <= PLAN_DAYS)).map((p) => p.id)])];
@@ -1078,7 +1084,7 @@ async function raiseTick() {
   if (raising || store.settings.autoRaise === false) return;
   const key = store.settings.gbKey, base = (store.settings.gbUrl || '').replace(/\/+$/, '');
   if (!key || !base) return;
-  const h = new Date().getHours();
+  const h = parisNow().h;
   // 2.9.18 (24/11, Raphaël) : changements de prix UNIQUEMENT de 5h à 8h, jamais la journée — sauf un TEST demandé (à toute heure, comptes ouverts) — 2.9.19
   // 2.9.22 (25/11, Raphaël) : les prix se changent EN JOURNÉE (10h–19h), entre les publications DotB (le site retire les comptes
   // qui publient dans les 15 min), à un rythme calme ; plus jamais la nuit.
@@ -1415,7 +1421,7 @@ async function scheduler() {
     const d = today();
     if (nightOn() && !nightRunning) {
       if (inNight() && store.nightStartedDay !== d) { store.nightStartedDay = d; save(); nightStart().catch((e) => log(`Mode nuit : ${e.message}`, 'error')); }
-      else if (new Date().getHours() >= NIGHT_TO && store.nightStartedDay === d && store.nightEndedDay !== d) { store.nightEndedDay = d; save(); nightEnd().catch((e) => log(`Fin de nuit : ${e.message}`, 'error')); }
+      else if (parisNow().h >= NIGHT_TO && store.nightStartedDay === d && store.nightEndedDay !== d) { store.nightEndedDay = d; save(); nightEnd().catch((e) => log(`Fin de nuit : ${e.message}`, 'error')); }
     }
     // 2.9.17 : profil Sourcing ouvert aussi la journée (vérification des prix en continu par l'extension)
     if (store.settings.sourcingDay !== false && nightOn() && !inNight() && !nightRunning) {
@@ -1427,12 +1433,12 @@ async function scheduler() {
       }
     }
     if (nightWarmOn() && inNight() && !nightRunning) nightWarmTick().catch((e) => log(`Warm de nuit : ${e.message}`, 'error'));
-    if (store.settings.nightlyRestart !== false && store.lastNightly !== d && new Date().getHours() === 4) {
+    if (store.settings.nightlyRestart !== false && store.lastNightly !== d && parisNow().h === 4) {
       store.lastNightly = d; save();
       nightlyRestart().catch(() => {});
     }
     const mc = store.settings.morningCheck || {};
-    if (mc.enabled !== false && store.lastMorning !== d && new Date().getHours() >= (mc.hour ?? 8)) {
+    if (mc.enabled !== false && store.lastMorning !== d && parisNow().h >= (mc.hour ?? 8)) {
       store.lastMorning = d; save();
       morningCheck(false).catch(() => {});
     }
