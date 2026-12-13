@@ -56,8 +56,8 @@ function log(msg, level = 'info') {
 const DEFAULT_SETTINGS = {
   browserPath: '',
   profilesDir: DEFAULT_PROFILES_DIR,
-  startUrl: 'https://www.vinted.fr',
-  startUrls: ['https://www.vinted.fr/about?d=j#d=j', 'https://www.vinted.fr/'],
+  startUrl: 'https://www.google.fr/',
+  startUrls: ['https://www.google.fr/'],
   gbUrl: 'https://app.groupebarbaray.com',
   dotbToken: '',
   theme: 'dark',
@@ -111,6 +111,9 @@ function loadStore() {
   try { s = JSON.parse(fs.readFileSync(STORE_FILE, 'utf8')); } catch {}
   if (!s) s = { counter: 0, profiles: [], extensions: [], settings: {} };
   s.settings = { ...DEFAULT_SETTINGS, ...(s.settings || {}) };
+  // Migration : on n'ouvre plus Vinted directement au lancement d'un profil
+  if (JSON.stringify(s.settings.startUrls) === JSON.stringify(['https://www.vinted.fr/about?d=j#d=j', 'https://www.vinted.fr/'])) s.settings.startUrls = ['https://www.google.fr/'];
+  if (/vinted\.fr\/?$/.test(s.settings.startUrl || '')) s.settings.startUrl = 'https://www.google.fr/';
   // 2.8.5 : le warm « court » devient le réglage par défaut (une seule fois, l'utilisateur peut rechanger)
   if (!s.settings.warmCourtV285) { s.settings.warmIntensity = 'court'; s.settings.warmCourtV285 = true; }
   s.extensions = s.extensions || [];
@@ -164,6 +167,7 @@ function publicState() {
         open: openSet.has(p.id),
         launching: launching.has(p.id),
         busy: busy.get(p.id) || '',
+        warmClock: warmClocks.get(p.id) || null, // chrono du warm chronométré (début + durée)
         px: px ? { scheme: px.scheme, host: px.host, port: px.port, user: px.user, auth: px.auth, label: proxy.label(px) } : null,
         relay: !!(running.get(p.id) && running.get(p.id).relay),
         health: computeHealth(p),
@@ -250,7 +254,49 @@ async function poll() {
 // pour ne pas mélanger avec le dossier Brave existant (on peut revenir à Brave à tout moment).
 const sourcingEdge = (p) => !!(p && p.sourcing && store.settings.sourcingEdge !== false && browsers.detectEdge());
 const udir = (p) => (sourcingEdge(p) ? p.dir + '-edge' : p.dir);
-const browserFor = (p) => (sourcingEdge(p) ? browsers.detectEdge() : browsers.detect(store.settings.browserPath));
+// Choix du navigateur : Brave (par défaut) ou Chrome (réglage global browserEngine)
+function browserFor(p) {
+  if (sourcingEdge(p)) return browsers.detectEdge();
+  const engine = store.settings.browserEngine || 'brave';
+  const custom = store.settings.browserPath;
+  // Si un chemin personnalisé est donné, on l'utilise tel quel
+  if (custom) return browsers.detect(custom);
+  // Sinon on force le navigateur choisi dans les paramètres
+  const b = browsers.detect();
+  if (!b) return null;
+  if (engine === 'chrome') {
+    // Cherche Chrome dans les candidats
+    const all = [b]; // detect() retourne le premier trouvé
+    // On re-détecte en cherchant spécifiquement Chrome
+    const found = browsers.detect();
+    // Forcer la détection Chrome
+    const os_ = require('os');
+    const fs_ = require('fs');
+    const path_ = require('path');
+    const home = os_.homedir();
+    let chromePath = null;
+    if (process.platform === 'win32') {
+      const pf = process.env['PROGRAMFILES'] || 'C:\\Program Files';
+      const pf86 = process.env['PROGRAMFILES(X86)'] || 'C:\\Program Files (x86)';
+      const la = process.env['LOCALAPPDATA'] || path_.join(home, 'AppData', 'Local');
+      for (const base of [pf, pf86, la]) {
+        const p_ = path_.join(base, 'Google', 'Chrome', 'Application', 'chrome.exe');
+        if (fs_.existsSync(p_)) { chromePath = p_; break; }
+      }
+    } else if (process.platform === 'darwin') {
+      const p_ = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+      if (fs_.existsSync(p_)) chromePath = p_;
+    } else {
+      for (const p_ of ['/usr/bin/google-chrome', '/usr/bin/chromium']) {
+        if (fs_.existsSync(p_)) { chromePath = p_; break; }
+      }
+    }
+    if (chromePath) return { name: 'Chrome', path: chromePath };
+    // Chrome introuvable, on tombe sur Brave
+    return b;
+  }
+  return b;
+}
 
 function buildArgs(p, extra = [], { disableFeatures = [], locale } = {}) {
   const loc = locale || FP.localeFor('FR');
@@ -266,6 +312,9 @@ function buildArgs(p, extra = [], { disableFeatures = [], locale } = {}) {
     `--remote-debugging-port=${portOf(p)}`,
     '--no-first-run',
     '--no-default-browser-check',
+    // Le warm tourne dans une fenêtre en arrière-plan : elle doit continuer à s'afficher, défiler et cliquer
+    '--disable-backgrounding-occluded-windows',
+    '--disable-renderer-backgrounding',
     '--disable-session-crashed-bubble',
     '--hide-crash-restore-bubble',
     `--lang=${loc.lang}`,
@@ -296,10 +345,10 @@ async function realHardware() {
   return realHw;
 }
 async function ensureFingerprint(p) {
-  if (p.fp && p.fp.v === 1) return p.fp;
-  p.fp = FP.generate(p.id + ':' + p.createdAt, await realHardware());
+  if (p.fp && p.fp.v === 3) return p.fp; // v3 (11/12) : + signature canvas/audio propre à chaque profil (les v2 sont recréées, mêmes cœurs)
+  p.fp = FP.generate(p.id + ':' + p.createdAt, { ...(await realHardware()), platform: process.platform });
   save();
-  log(`${pcode(p)} : empreinte créée — écran ${p.fp.screen.width}×${p.fp.screen.height}, ${p.fp.cores} cœurs, ${p.fp.memory} Go, ${p.fp.gpu.renderer.replace(/^ANGLE \(|, D3D11\)$/g, '').split(',')[1] || ''}`.trim());
+  log(`${pcode(p)} : empreinte créée — ${p.fp.mac ? 'vrai Mac (écran et carte graphique réels)' : `écran ${p.fp.screen.width}×${p.fp.screen.height}`}, ${p.fp.cores} cœurs, ${p.fp.memory} Go${p.fp.gpu ? ', ' + (p.fp.gpu.renderer.replace(/^ANGLE \(|, D3D11\)$/g, '').split(',')[1] || '').trim() : ''}`);
   return p.fp;
 }
 
@@ -315,6 +364,21 @@ function notify(title, body) {
 }
 
 // N'ouvre que les pages demandées : pas de restauration de l'ancienne session (about:blank, warm…)
+// 10/12 : fuite WebRTC vue sur IPFighter (vraie IP de la box au lieu du proxy). Le switch --force-webrtc-ip-handling-policy
+// n'a plus d'effet sur Chrome récent (testé sur Chrome 158) ; la préférence du profil, elle, bloque tout le trafic WebRTC hors proxy.
+function lockWebrtc(p) {
+  // Toujours (proxy renseigné dans GB ou non : un proxy réglé ailleurs passait à côté)
+  const prof = path.join(udir(p), 'Default');
+  const prefFile = path.join(prof, 'Preferences');
+  try {
+    fs.mkdirSync(prof, { recursive: true });
+    let prefs = {};
+    if (fs.existsSync(prefFile)) prefs = JSON.parse(fs.readFileSync(prefFile, 'utf8'));
+    prefs.webrtc = { ...(prefs.webrtc || {}), ip_handling_policy: 'disable_non_proxied_udp', multiple_routes_enabled: false, nonproxied_udp_enabled: false };
+    fs.writeFileSync(prefFile, JSON.stringify(prefs));
+  } catch (e) { log(`${pcode(p)} : blocage WebRTC — ${e.message}`, 'warn'); }
+}
+
 function prepareSession(p, locale) {
   const prof = path.join(udir(p), 'Default');
   try {
@@ -340,7 +404,8 @@ function prepareSession(p, locale) {
     }
     // Boucliers Brave coupés sur Vinted (et DotB) : la page se comporte comme chez un utilisateur normal,
     // et Brave ne brouille pas l'empreinte que GB applique déjà. Ils restent actifs sur les autres sites (warm).
-    if (store.settings.shieldsOffVinted !== false) {
+    const isBrave = (store.settings.browserEngine || 'brave') === 'brave' && !sourcingEdge(p);
+    if (isBrave && store.settings.shieldsOffVinted !== false) {
       const cs = prefs.profile.content_settings = prefs.profile.content_settings || {};
       const ex = cs.exceptions = cs.exceptions || {};
       const sh = ex.braveShields = ex.braveShields || {};
@@ -349,7 +414,7 @@ function prepareSession(p, locale) {
     }
     // Boucliers coupés partout (option) : Brave se comporte comme un navigateur classique, rien n'est bloqué
     // (cookies, pubs, mesures d'audience) — le warm récolte un maximum de cookies.
-    {
+    if (isBrave) {
       const cs = prefs.profile.content_settings = prefs.profile.content_settings || {};
       const ex = cs.exceptions = cs.exceptions || {};
       const sh = ex.braveShields = ex.braveShields || {};
@@ -376,8 +441,8 @@ async function openProfile(id, { force = false, url = null, headless = false, no
 
   const b = browserFor(p);
   if (!b) {
-    log('Brave introuvable — indique le chemin de brave.exe dans Paramètres', 'error');
-    return { ok: false, error: 'Brave introuvable. Installe Brave ou indique le chemin de brave.exe dans Paramètres.' };
+    log(`${(store.settings.browserEngine || 'brave') === 'chrome' ? 'Chrome' : 'Brave'} introuvable — indique le chemin dans Paramètres`, 'error');
+    return { ok: false, error: `${(store.settings.browserEngine || 'brave') === 'chrome' ? 'Chrome' : 'Brave'} introuvable. Installe-le ou indique le chemin dans Paramètres.` };
   }
 
   if (force) {
@@ -437,10 +502,14 @@ async function openProfile(id, { force = false, url = null, headless = false, no
 
   // Pages à ouvrir : ouvertes par GB après la mise en place de l'empreinte
   // Profil Sourcing SHEIN : il s'ouvre sur SHEIN, jamais sur Vinted
-  const pages = url ? [url] : p.startUrl ? [p.startUrl] : p.sourcing ? ['https://fr.shein.com/']
-    : ((store.settings.startUrls && store.settings.startUrls.length) ? store.settings.startUrls : [store.settings.startUrl || 'https://www.vinted.fr/']);
+  // 10/12 (Raphaël : « il faut vraiment Google ») : à l'ouverture normale, jamais Vinted en direct — Google d'abord.
+  // Vinted ne s'ouvre que via une action explicite (DotB, warm, préparation création de compte, « ouvrir l'URL »).
+  const noVinted = (l) => (l || []).filter((u) => u && !/(^|\/\/|\.)vinted\./i.test(u));
+  const pages = url ? [url] : p.sourcing ? ['https://fr.shein.com/']
+    : (() => { const l = noVinted([...(p.startUrl ? [p.startUrl] : []), ...(store.settings.startUrls || [])]); return l.length ? [...new Set(l)] : ['https://www.google.fr/']; })();
   if (headless) { extra.push('--headless=new'); extra.push(url || 'about:blank'); }
   else { extra.push('about:blank'); prepareSession(p, locale); }
+  lockWebrtc(p); // après prepareSession (qui réécrit les préférences)
 
   launching.add(id);
   broadcast();
@@ -519,12 +588,14 @@ async function afterLaunch(id, pages, geo) {
   if (!(await waitAlive(portOf(p), 30000))) throw new Error('le navigateur ne répond pas');
   // 1) Empreinte + fuseau horaire, appliqués avant toute page
   //    (pas pour le profil Sourcing sous Edge : on garde la vraie empreinte d'un Edge normal)
-  if (store.settings.fpEnabled !== false && !sourcingEdge(p)) {
-    const fp = await ensureFingerprint(p);
+  //    Le blocage WebRTC (vraie IP) s'applique TOUJOURS, même empreinte désactivée ou profil Sourcing.
+  {
+    const withFp = store.settings.fpEnabled !== false && !sourcingEdge(p);
     try {
-      const g = await new Guardian(portOf(p), { script: FP.injectionScript(fp), timezone: geo && geo.timezone }).start();
+      const script = withFp ? FP.injectionScript(await ensureFingerprint(p), { rtcRelay: true }) : FP.rtcScript();
+      const g = await new Guardian(portOf(p), { script, timezone: withFp ? geo && geo.timezone : null }).start();
       guardians.set(id, g);
-    } catch (e) { log(`${pcode(p)} : empreinte non appliquée — ${e.message}`, 'warn'); }
+    } catch (e) { log(`${pcode(p)} : empreinte / blocage WebRTC non appliqués — ${e.message}`, 'error'); }
   }
   // 2) Ouverture des pages de démarrage dans des onglets créés par GB,
   //    puis fermeture des onglets vides restants (about:blank, nouvel onglet…)
@@ -551,6 +622,34 @@ async function afterLaunch(id, pages, geo) {
       }
     };
     await sleep(2500); await cleanup();
+    // Contrôle : WebRTC est-il bien verrouillé dans les pages ? (résultat dans le Journal)
+    try {
+      const tid = [...mine][0];
+      const { sessionId } = await c.send('Target.attachToTarget', { targetId: tid, flatten: true });
+      const r = await c.send('Runtime.evaluate', { expression: 'self.RTCPeerConnection ? new RTCPeerConnection().getConfiguration().iceTransportPolicy : "absent"', returnByValue: true }, sessionId);
+      await c.send('Target.detachFromTarget', { sessionId }).catch(() => {});
+      const v = r && r.result && r.result.value;
+      // Couche 2 (réglage du profil) testée seule, dans un « monde isolé » où le script GB n'est pas présent :
+      // on interroge un vrai serveur STUN et on compte les adresses qui sortent.
+      let leak = null;
+      try {
+        const s2 = (await c.send('Target.attachToTarget', { targetId: tid, flatten: true })).sessionId;
+        const tree = await c.send('Page.getFrameTree', {}, s2);
+        const w = await c.send('Page.createIsolatedWorld', { frameId: tree.frameTree.frame.id, worldName: 'gbcheck' }, s2);
+        const rr = await c.send('Runtime.evaluate', { contextId: w.executionContextId, awaitPromise: true, returnByValue: true, expression: `(async () => {
+          const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] }); const out = [];
+          pc.onicecandidate = (e) => { if (e.candidate && e.candidate.candidate) out.push(e.candidate.candidate); };
+          pc.createDataChannel('x'); await pc.setLocalDescription(await pc.createOffer());
+          await new Promise((r) => setTimeout(r, 3000)); pc.close();
+          return out.filter((x) => !/ typ relay /.test(x)).length; })()` }, s2);
+        await c.send('Target.detachFromTarget', { sessionId: s2 }).catch(() => {});
+        leak = rr && rr.result ? rr.result.value : null;
+      } catch {}
+      if (v === 'relay' && leak === 0) log(`${pcode(p)} : WebRTC verrouillé ✓✓ (script + réglage du profil) — vraie IP invisible`, 'success');
+      else if (v === 'relay' && leak == null) log(`${pcode(p)} : WebRTC : script ✓, contrôle du réglage du profil impossible (profil fermé ou page pas prête) — rouvre le profil pour revérifier`, 'warn');
+      else if (v === 'relay') log(`${pcode(p)} : WebRTC : script ✓ mais réglage du profil ✗ (${leak} adresse(s) hors proxy) — les cadres intégrés peuvent encore fuiter`, 'warn');
+      else log(`${pcode(p)} : ⚠ WebRTC NON verrouillé (${v}) — la vraie IP peut fuiter`, 'error');
+    } catch (e) { log(`${pcode(p)} : contrôle WebRTC impossible — ${e.message}`, 'warn'); }
     await sleep(6000); await cleanup();
   } finally { c.close(); }
   // 3) Automatisations DotB
@@ -665,8 +764,23 @@ async function closeProfile(id, { quiet = false, keepInList = false } = {}) {
 
 // ── Warm : navigation humaine (Google, leboncoin, Wikipédia, sites FR) ──
 const warmStops = new Set();
+const warmClocks = new Map(); // id -> { start, minutes } : chrono affiché dans GB pendant un warm de 15 min
 
-async function warmProfile(id, { intensity: forced, closeAfter = false, focus = '' } = {}) {
+// Mac : le warm ne doit pas passer devant ce que tu fais. On note l'appli au premier plan et on la remet devant.
+function frontApp() {
+  if (process.platform !== 'darwin') return null;
+  try {
+    const asn = require('child_process').execFileSync('lsappinfo', ['front'], { encoding: 'utf8', timeout: 2000 }).trim();
+    const out = require('child_process').execFileSync('lsappinfo', ['info', '-only', 'bundleid', asn], { encoding: 'utf8', timeout: 2000 });
+    const m = out.match(/"CFBundleIdentifier"="([^"]+)"/); return m ? m[1] : null;
+  } catch { return null; }
+}
+function giveFocusBack(bundleId) {
+  if (!bundleId || process.platform !== 'darwin') return;
+  try { require('child_process').execFile('open', ['-b', bundleId], () => {}); } catch {}
+}
+
+async function warmProfile(id, { intensity: forced, closeAfter = false, focus = '', minutes = 0 } = {}) {
   const p = findProfile(id);
   if (!p) return { ok: false, error: 'Profil introuvable' };
   // DotB en train de démarrer dans ce profil : on attend qu'il ait fini (1 min 30 max) au lieu de refuser le warm.
@@ -677,14 +791,17 @@ async function warmProfile(id, { intensity: forced, closeAfter = false, focus = 
   broadcast();
   const intensity = forced || store.settings.warmIntensity || 'court';
   const wasOpen = await portAlive(portOf(p));
-  log(`${pcode(p)} : warm lancé (${intensity})`);
+  log(`${pcode(p)} : warm lancé (${minutes ? minutes + " min" : intensity})`);
   let c, pausedDotb = false;
   try {
     if (!(await portAlive(portOf(p)))) {
+      const front = frontApp(); // Mac : l'appli que tu utilisais, pour te la rendre juste après
       const r = await openProfile(id, { noDotb: true });
       if (!r.ok) throw new Error(r.error);
       if (!(await waitAlive(portOf(p)))) throw new Error('le profil ne répond pas');
-      await sleep(4000);
+      await sleep(1500);
+      if (focus !== 'creation') giveFocusBack(front);
+      await sleep(2500);
     }
     // Profil déjà ouvert avec DotB : on coupe ses automatisations (likes, Smart Agent, commandes, Bridge)
     // pendant le warm, pour qu'aucune demande DotB ne passe ; elles sont relancées à la fin.
@@ -694,9 +811,12 @@ async function warmProfile(id, { intensity: forced, closeAfter = false, focus = 
       pausedDotb = true;
     }
     c = await CDP.forPort(portOf(p));
+    const clockMin = focus === 'creation' ? 15 : minutes;
+    if (clockMin > 0) { warmClocks.set(id, { start: Date.now(), minutes: clockMin }); broadcast(); }
     const res = await warm.runWarm(c, {
       intensity,
       focus,
+      minutes,
       shouldStop: () => warmStops.has(id),
       log: (m) => { busy.set(id, `Warm · ${m.length > 42 ? m.slice(0, 40) + '…' : m}`); broadcast(); log(`${pcode(p)} warm · ${m}`); },
     });
@@ -720,6 +840,7 @@ async function warmProfile(id, { intensity: forced, closeAfter = false, focus = 
   } finally {
     if (c) c.close();
     busy.delete(id);
+    warmClocks.delete(id);
     warmStops.delete(id);
     broadcast();
     // Profil ouvert par le warm (donc sans DotB) : on le ferme. S'il doit rester ouvert (« relancer s'il plante »
@@ -729,7 +850,7 @@ async function warmProfile(id, { intensity: forced, closeAfter = false, focus = 
       if (p.dotbAuto) { log(`${pcode(p)} : warm fini, relance de DotB`); setTimeout(() => runDotbAuto(id).catch(() => {}), 3000); }
       else log(`${pcode(p)} : warm fini — DotB a été mis en pause pendant le warm, relance-le si besoin`, 'warn');
     }
-    if (!wasOpen && (closeAfter || p.keepAlive || p.dotbAuto)) {
+    if (!wasOpen && focus !== 'creation' && (closeAfter || p.keepAlive || p.dotbAuto)) { // création de compte : on laisse Vinted ouvert
       await closeProfile(id, { quiet: true, keepInList: nightNow }); // la nuit : il doit rouvrir à 07h
       noDotbSessions.delete(id);
       if ((p.keepAlive || p.dotbAuto) && !nightNow) { await sleep(3000); openProfile(id).catch(() => {}); }
@@ -776,8 +897,10 @@ async function nightlyRestart() {
 
 // ── Démarrage avec Windows : GB Browser se lance seul et rouvre les profils qui étaient ouverts ──
 function applyAutoStart() {
-  if (process.platform !== 'win32' || !app.isPackaged) return;
-  try { app.setLoginItemSettings({ openAtLogin: store.settings.autoStart !== false, args: ['--autostart'] }); } catch {}
+  if (!app.isPackaged) return;
+  if (process.platform === 'win32' || process.platform === 'darwin') {
+    try { app.setLoginItemSettings({ openAtLogin: store.settings.autoStart !== false, args: ['--autostart'] }); } catch {}
+  }
 }
 async function reopenAfterBoot() {
   if (nightOn() && inNight()) {
@@ -1534,7 +1657,7 @@ function currentIp(p) {
   if (!proxy.parseProxy(p.proxy)) return realIp ? realIp.ip : 'IP réelle';
   return p.proxyTest && p.proxyTest.ok ? p.proxyTest.ip : null;
 }
-function fpKey(fp) { return fp ? `${fp.screen.width}x${fp.screen.height}|${fp.gpu.renderer}|${fp.cores}|${fp.memory}` : null; }
+function fpKey(fp) { return fp && fp.screen && fp.gpu ? `${fp.screen.width}x${fp.screen.height}|${fp.gpu.renderer}|${fp.cores}|${fp.memory}` : null; } // Mac : matériel réel partagé, pas d'alerte
 function sharedWith(p) {
   const ip = currentIp(p), k = fpKey(p.fp);
   const ipShared = ip ? store.profiles.filter((x) => x.id !== p.id && !x.closedByVinted && currentIp(x) === ip) : [];
@@ -1857,6 +1980,27 @@ async function dotbWatch() {
 let ramCache = { at: 0, data: {} };
 function measureRam() {
   return new Promise((resolve) => {
+    if (process.platform === 'darwin') {
+      // macOS : ps aux pour mesurer la RAM des processus Brave/Chrome
+      const child = spawn('ps', ['aux']);
+      let out = '';
+      child.stdout.on('data', (d) => { out += d; });
+      child.on('exit', () => {
+        const data = {};
+        for (const line of out.split('\n')) {
+          if (!line.includes('Brave') && !line.includes('Chrome') && !line.includes('Google Chrome')) continue;
+          const cols = line.trim().split(/\s+/);
+          if (cols.length < 11) continue;
+          const rss = (Number(cols[5]) || 0) * 1024; // RSS en KB -> bytes
+          const cmd = cols.slice(10).join(' ');
+          const p = store.profiles.find((x) => cmd.includes(x.dir));
+          if (p) data[p.id] = (data[p.id] || 0) + rss;
+        }
+        resolve(data);
+      });
+      child.on('error', () => resolve({}));
+      return;
+    }
     if (process.platform !== 'win32') return resolve({});
     const ps = "Get-CimInstance Win32_Process -Filter \"Name='brave.exe' OR Name='chrome.exe'\" | ForEach-Object { $_.CommandLine + '|' + $_.WorkingSetSize }";
     const child = spawn('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], { windowsHide: true });
@@ -2655,7 +2799,7 @@ function setupIPC() {
       return { ok: true };
     } finally { if (c) c.close(); }
   });
-  handle('profile:warm', (id) => warmProfile(id));
+  handle('profile:warm', (id) => warmProfile(id, { minutes: 15 })); // bouton « Lancer un warm » : 15 min
   handle('profile:folder', (id) => {
     const p = findProfile(id);
     if (p) { fs.mkdirSync(p.dir, { recursive: true }); shell.openPath(p.dir); }
@@ -2820,6 +2964,8 @@ function setupIPC() {
     if (p) log(`${pcode(p)} : Vinted ${logged ? 'connecté' : logged === false ? 'non connecté' : 'état inconnu'}`, logged ? 'success' : 'warn');
     return logged;
   });
+  handle('profile:warmVinted', (id) => warmProfile(id, { focus: 'vintedTimed', minutes: 10 })); // warm Vinted 10 min (compte existant)
+  handle('profile:prepCreate', (id) => warmProfile(id, { intensity: 'court', focus: 'creation' }));
   handle('profile:warmStop', (id) => { warmStops.add(id); return true; });
   handle('profile:recopyCookies', async (id) => {
     const p = findProfile(id);
@@ -2831,7 +2977,7 @@ function setupIPC() {
   });
   handle('profile:warmMany', async (ids) => {
     const queue = [...ids];
-    const worker = async () => { while (queue.length) await warmProfile(queue.shift()); };
+    const worker = async () => { while (queue.length) await warmProfile(queue.shift(), { minutes: 15 }); };
     await Promise.all([worker(), worker()]); // 2 warms en parallèle maximum
     return true;
   });
@@ -2985,7 +3131,7 @@ function setupIPC() {
 
   // Paramètres
   handle('settings:save', (data = {}) => {
-    const allowed = ['browserPath', 'profilesDir', 'startUrl', 'gbUrl', 'theme', 'dotbToken', 'proxyTimeout', 'warmIntensity', 'warmPaused', 'closeWelcome', 'scalencyDir', 'startUrls', 'fpEnabled', 'notify', 'ecoRam', 'autoWarm', 'allow3pCookies', 'autoPrudence', 'memorySaver', 'autoUpdate', 'morningCheck', 'pubAlert', 'gbKey', 'vintedIcon', 'shieldsOffVinted', 'autoStart', 'nightlyRestart', 'shieldsOffAll', 'nightShein', 'autoRaise', 'dotbRange', 'nightWarm', 'sourcingEdge'];
+    const allowed = ['browserPath', 'browserEngine', 'profilesDir', 'startUrl', 'gbUrl', 'theme', 'dotbToken', 'proxyTimeout', 'warmIntensity', 'warmPaused', 'closeWelcome', 'scalencyDir', 'startUrls', 'fpEnabled', 'notify', 'ecoRam', 'autoWarm', 'allow3pCookies', 'autoPrudence', 'memorySaver', 'autoUpdate', 'morningCheck', 'pubAlert', 'gbKey', 'vintedIcon', 'shieldsOffVinted', 'autoStart', 'nightlyRestart', 'shieldsOffAll', 'nightShein', 'autoRaise', 'dotbRange', 'nightWarm', 'sourcingEdge'];
     for (const k of allowed) if (k in data) store.settings[k] = data[k];
     if ('profilesDir' in data) {
       store.settings.profilesDir = data.profilesDir || DEFAULT_PROFILES_DIR;
@@ -3000,7 +3146,7 @@ function setupIPC() {
   handle('gb:push', () => gbPush(true));
   handle('settings:pickBrowser', async () => {
     const r = await dialog.showOpenDialog(mainWindow, {
-      title: 'Choisis brave.exe', properties: ['openFile'],
+      title: process.platform === 'darwin' ? 'Choisis le navigateur' : 'Choisis brave.exe', properties: ['openFile'],
       filters: process.platform === 'win32' ? [{ name: 'Programme', extensions: ['exe'] }] : [],
     });
     return r.canceled ? null : r.filePaths[0];

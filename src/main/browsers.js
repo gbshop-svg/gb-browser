@@ -117,4 +117,33 @@ function detectEdge() {
   return null;
 }
 
-module.exports = { detect, detectEdge, braveUserDataDir, listBraveProfiles, killByUserDataDir, removeLocks };
+
+function chromeUserDataDir() {
+  const home = os.homedir();
+  if (process.platform === 'win32') {
+    const la = process.env['LOCALAPPDATA'] || path.join(home, 'AppData', 'Local');
+    return path.join(la, 'Google', 'Chrome', 'User Data');
+  }
+  if (process.platform === 'darwin') return path.join(home, 'Library', 'Application Support', 'Google', 'Chrome');
+  return path.join(home, '.config', 'google-chrome');
+}
+
+// Liste les profils Chrome existants (lus dans "Local State")
+function listChromeProfiles() {
+  const dir = chromeUserDataDir();
+  const ls = path.join(dir, 'Local State');
+  if (!fs.existsSync(ls)) return { dir, profiles: [] };
+  let state = {};
+  try { state = JSON.parse(fs.readFileSync(ls, 'utf8')); } catch { return { dir, profiles: [] }; }
+  const cache = (state.profile && state.profile.info_cache) || {};
+  const profiles = Object.entries(cache)
+    .filter(([d]) => fs.existsSync(path.join(dir, d)))
+    .map(([d, info]) => ({
+      dir: d,
+      name: info.name || d,
+      user: info.user_name || info.gaia_name || '',
+    }));
+  return { dir, profiles };
+}
+
+module.exports = { detect, detectEdge, braveUserDataDir, chromeUserDataDir, listBraveProfiles, listChromeProfiles, killByUserDataDir, removeLocks };

@@ -1,7 +1,7 @@
 {
   "name": "gb-browser",
   "productName": "GB Browser",
-  "version": "2.9.43",
+  "version": "2.9.44",
   "description": "GB Browser - gestionnaire de profils anti-detect Groupe Barbaray (Brave isolé par compte Vinted, DotB intégré)",
   "main": "src/main/index.js",
   "author": "Groupe Barbaray",
@@ -9,7 +9,11 @@
   "scripts": {
     "start": "electron .",
     "dist": "electron-builder --win nsis",
-    "release": "electron-builder --win nsis --publish always"
+    "release": "electron-builder --win nsis --publish always",
+    "dist:mac": "electron-builder --mac dmg",
+    "dist:win": "electron-builder --win nsis",
+    "release:mac": "electron-builder --mac dmg --publish always",
+    "release:win": "electron-builder --win nsis --publish always"
   },
   "dependencies": {
     "electron-updater": "6.3.9"
@@ -62,6 +66,25 @@
         "repo": "gb-browser",
         "releaseType": "release"
       }
-    ]
+    ],
+    "mac": {
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64",
+            "x64"
+          ]
+        }
+      ],
+      "icon": "assets/icon.png",
+      "category": "public.app-category.utilities",
+      "identity": null,
+      "hardenedRuntime": false
+    },
+    "dmg": {
+      "title": "GB Browser",
+      "artifactName": "GB-Browser-${version}-${arch}.dmg"
+    }
   }
 }

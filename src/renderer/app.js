@@ -189,9 +189,10 @@ function render() {
   $('#nc-dotb-sub').textContent = !d.settings.hasDotbToken ? 'non configuré' : dotbError() ? 'erreur API' : accs ? `${online} compte(s) en ligne` : 'connexion…';
   $('#st-relay').textContent = d.relays ? `${d.relays} actif(s)` : 'en veille';
   $('#sd-relay').className = 'sdot ' + (d.relays ? 'ok' : '');
-  $('#st-browser').textContent = d.browser ? `${d.browser.name} trouvé` : 'Brave introuvable';
+  const engineLabel = (d.settings.browserEngine || 'brave') === 'chrome' ? 'Chrome' : 'Brave';
+  $('#st-browser').textContent = d.browser ? `${d.browser.name} trouvé` : `${engineLabel} introuvable`;
   $('#st-browser').title = d.browser ? d.browser.path : '';
-  $('#sd-browser').className = 'sdot ' + (d.browser ? (d.browser.name === 'Brave' ? 'ok' : 'warn') : 'err');
+  $('#sd-browser').className = 'sdot ' + (d.browser ? 'ok' : 'err');
   $('#version').textContent = `v${d.version} · GB Browser`;
   const u = d.update || {};
   $('#update-box').innerHTML = u.status === 'ready'
@@ -349,7 +350,8 @@ function rowProfile(p) {
   const st = statusOf(p.status);
   const ds = dotbStateOf(p);
   const dotbCell = `<span class="badge ${ds.cls}" title="${esc(p.dotbAccountLabel || '')}"><span class="bd" style="background:${ds.cls === 'green' ? '#22c55e' : ds.cls === 'orange' ? '#f59e0b' : 'var(--text-3)'}"></span>${esc(ds.label)}</span>`;
-  const busy = p.busy ? `<span class="busy-label" title="${esc(p.busy)}"><span class="spin"></span>${esc(p.busy.length > 28 ? p.busy.slice(0, 27) + '…' : p.busy)}</span>${p.busy.startsWith('Warm') ? `<button class="btn sm" data-act="warm-stop" data-id="${p.id}">Arrêter</button>` : ''}` : '';
+  const clock = p.warmClock ? `<span class="warm-chrono" data-start="${p.warmClock.start}" data-min="${p.warmClock.minutes}" style="font-variant-numeric:tabular-nums;font-weight:600;margin-left:6px">⏱ ${chronoText(p.warmClock.start, p.warmClock.minutes)}</span>` : '';
+  const busy = p.busy ? `<span class="busy-label" title="${esc(p.busy)}"><span class="spin"></span>${esc(p.busy.length > 28 ? p.busy.slice(0, 27) + '…' : p.busy)}${clock}</span>${p.busy.startsWith('Warm') ? `<button class="btn sm" data-act="warm-stop" data-id="${p.id}">Arrêter</button>` : ''}` : '';
   const action = p.launching && !p.open
     ? `<button class="btn wait-btn" disabled><span class="spin"></span>Lancement…</button>`
     : p.open
@@ -542,7 +544,7 @@ function pageHealthTech(tabs) {
           <td>${p.open ? `<span class="state ok">Ouvert</span>${r ? `<div class="pmeta">${fmtMo(r)}</div><div class="ramb"><i style="width:${Math.min(100, (r / 1073741824) * 100)}%"></i></div>` : ''}` : `<span class="state wait">Fermé</span><div class="pmeta">${ago(p.lastOpened)}</div>`}</td>
           <td>${p.px ? (p.proxyTest ? (p.proxyTest.ok ? `<span class="state ok">${esc(p.proxyTest.countryCode || '')} · ${p.proxyTest.ms} ms</span><div class="pmeta">${esc(p.proxyTest.timezone || '')}</div>` : '<span class="state off">Hors ligne</span>') : '<span class="state wait">Non testé</span>') : '<span class="state real">IP réelle</span>'}</td>
           <td><span class="badge ${ds.cls}">${esc(ds.label)}</span>${p.dotbStartedAt ? `<div class="pmeta">lancé ${ago(p.dotbStartedAt)}</div>` : ''}</td>
-          <td>${fp ? `<div class="pmeta" style="font-family:inherit">${fp.screen.width}×${fp.screen.height} · ${fp.cores} cœurs · ${fp.memory} Go</div><div class="pmeta" title="${esc(fp.gpu.renderer)}">${esc((fp.gpu.renderer.split(', ')[1] || '').replace(/ \(0x[0-9A-F]+\).*/, ''))}</div>` : '<span class="muted">à la 1re ouverture</span>'}</td>
+          <td>${fp ? `<div class="pmeta" style="font-family:inherit">${fp.screen ? `${fp.screen.width}×${fp.screen.height}` : 'Mac réel'} · ${fp.cores} cœurs · ${fp.memory} Go</div>${fp.gpu ? `<div class="pmeta" title="${esc(fp.gpu.renderer)}">${esc((fp.gpu.renderer.split(', ')[1] || '').replace(/ \(0x[0-9A-F]+\).*/, ''))}</div>` : ''}` : '<span class="muted">à la 1re ouverture</span>'}</td>
           <td>${day && day <= 7 ? `<span class="pill orange">Jour ${day}/7</span>` : p.warmPlan && p.warmPlan.done ? '<span class="pill green">Chauffé</span>' : ''}<div class="pmeta">${p.lastWarm ? 'warm ' + ago(p.lastWarm) : 'jamais warmé'}${p.warmCount ? ` · ${p.warmCount}×` : ''}</div></td>
           <td><div class="toggle ${p.keepAlive ? 'on' : ''}" data-act="tg-keep" data-id="${p.id}"></div></td>
           <td><div class="toggle ${p.dotbAuto ? 'on' : ''}" data-act="tg-dotbauto" data-id="${p.id}"></div></td>
@@ -902,11 +904,14 @@ function pageSettings() {
       <div class="col">
         <div class="card">
           <div class="card-head"><div class="hi" style="color:#f59e0b;background:rgba(245,158,11,.12)">${ic('globe')}</div>
-            <div><h3>Navigateur</h3><div class="hs">Brave est lancé avec un dossier isolé par profil.</div></div></div>
+            <div><h3>Navigateur</h3><div class="hs">Le navigateur est lancé avec un dossier isolé par profil.</div></div></div>
           <div class="card-body">
-            <div class="field"><label>Chemin de brave.exe ${d.browser ? '<span class="pill green"><span class="pd"></span>trouvé</span>' : '<span class="pill red"><span class="pd"></span>introuvable</span>'}</label>
-              <div class="input-row"><input class="input mono" id="set-browser" value="${esc(browserPath)}" placeholder="C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe"><button class="btn" data-act="pick-browser">${ic('folder')}Parcourir</button></div>
-              ${d.browser ? '' : `<div class="hint">Brave n’est pas installé ? <span class="st-sub link" style="display:inline" data-ext="https://brave.com/fr/download/">Télécharger Brave</span></div>`}</div>
+            <div class="field"><label>Moteur</label>
+              <div class="seg" style="align-self:flex-start"><span class="${(s.browserEngine || 'brave') === 'brave' ? 'active' : ''}" data-act="set-engine" data-val="brave">Brave</span><span class="${(s.browserEngine || 'brave') === 'chrome' ? 'active' : ''}" data-act="set-engine" data-val="chrome">Chrome</span></div>
+              <div class="hint">Chrome est recommandé pour la création de comptes (empreinte plus courante). Brave pour l'exploitation quotidienne.</div></div>
+            <div class="field"><label>Chemin personnalisé (optionnel) ${d.browser ? '<span class="pill green"><span class="pd"></span>trouvé</span>' : '<span class="pill red"><span class="pd"></span>introuvable</span>'}</label>
+              <div class="input-row"><input class="input mono" id="set-browser" value="${esc(browserPath)}" placeholder="${(s.browserEngine || 'brave') === 'chrome' ? 'Détection auto de Chrome' : 'Détection auto de Brave'}"><button class="btn" data-act="pick-browser">${ic('folder')}Parcourir</button></div>
+              ${d.browser ? '' : `<div class="hint">${(s.browserEngine || 'brave') === 'chrome' ? 'Chrome' : 'Brave'} n'est pas installé ? <span class="st-sub link" style="display:inline" data-ext="${(s.browserEngine || 'brave') === 'chrome' ? 'https://www.google.com/chrome/' : 'https://brave.com/fr/download/'}">${(s.browserEngine || 'brave') === 'chrome' ? 'Télécharger Chrome' : 'Télécharger Brave'}</span></div>`}</div>
             <div class="field"><label>Dossier des profils</label>
               <div class="input-row"><input class="input mono" id="set-profiles" value="${esc(s.profilesDir)}"><button class="btn" data-act="pick-profiles">${ic('folder')}Parcourir</button></div>
               <div class="hint">Les profils existants restent dans l’ancien dossier si tu le changes.</div></div>
@@ -1380,8 +1385,7 @@ async function saveAccount(markCreated) {
   toast(markCreated ? 'Compte enregistré — prêt dans 24 h' : 'Compte enregistré', 'ok');
 }
 async function startWarm(ids) {
-  const len = { court: '2-3', normal: '5-8', long: '10-15' }[S.data.settings.warmIntensity || 'court'];
-  toast(`Warm lancé sur ${ids.length} profil(s) — environ ${len} min chacun. Ne touche pas à la fenêtre du warm.`);
+  toast(`Warm lancé sur ${ids.length} profil(s) — environ 15 min chacun (2 en même temps). Ne touche pas à la fenêtre du warm.`);
   if (ids.length === 1) {
     const r = await gb.invoke('profile:warm', ids[0]);
     if (r && r.ok) toast(`${pcode(prof(ids[0]).num)} : warm terminé`, 'ok'); else if (r && r.error) toast(r.error, 'err');
@@ -1429,6 +1433,16 @@ const ACTIONS = {
     const more = [
       { header: 'Profil' },
       { label: 'Configurer le proxy', icon: 'globe', run: () => proxyModal(p) },
+      { label: 'Warm Vinted (10 min)', icon: 'flame', run: async () => {
+        toast(`${pcode(p.num)} : warm Vinted de 10 min (annonces, quelques favoris, aucune offre), en fond`);
+        const r = await gb.invoke('profile:warmVinted', p.id);
+        if (r && r.ok) toast(`${pcode(p.num)} : warm Vinted terminé`, 'ok'); else if (r && r.error) toast(r.error, 'err');
+      } },
+      { label: 'Préparer une création de compte', icon: 'flame', run: async () => {
+        toast(`${pcode(p.num)} : warm de 15 min sur plein de sites (sans Vinted), en fond`);
+        const r = await gb.invoke('profile:prepCreate', p.id);
+        if (r && r.ok) toast(`${pcode(p.num)} : prêt — ouvre Vinted toi-même dans la fenêtre du profil`, 'ok'); else if (r && r.error) toast(r.error, 'err');
+      } },
       { label: 'Vérifier la connexion Vinted', icon: 'check', run: async () => {
         toast(`${pcode(p.num)} : vérification…`);
         const r = await gb.invoke('profile:checkVinted', p.id);
@@ -1608,12 +1622,14 @@ const ACTIONS = {
   'log-clear': () => { if (confirm('Effacer le journal ?')) gb.invoke('log:clear'); },
 
   // Paramètres
+  'set-engine': async (el) => { const v = el.dataset.val; await gb.invoke('settings:save', { browserEngine: v }); S.data.settings.browserEngine = v; render(); toast(`Navigateur : ${v === 'chrome' ? 'Chrome' : 'Brave'}`, 'ok'); },
   'pick-browser': async () => { const f = await gb.invoke('settings:pickBrowser'); if (f) { S.drafts['set-browser'] = f; render(); } },
   'pick-profiles': async () => { const f = await gb.invoke('settings:pickFolder'); if (f) { S.drafts['set-profiles'] = f; render(); } },
   'save-browser': async () => {
     const bp = $('#set-browser').value.trim();
+    const engine = $('#set-engine') ? $('#set-engine').value : (S.data.settings.browserEngine || 'brave');
     const auto = S.data.browser && !S.data.settings.browserPath && bp === S.data.browser.path;
-    await gb.invoke('settings:save', { browserPath: auto ? '' : bp, profilesDir: $('#set-profiles').value.trim() });
+    await gb.invoke('settings:save', { browserEngine: engine, browserPath: auto ? '' : bp, profilesDir: $('#set-profiles').value.trim() });
     delete S.drafts['set-browser']; delete S.drafts['set-profiles'];
     toast('Navigateur enregistré', 'ok');
   },
@@ -1626,7 +1642,7 @@ const ACTIONS = {
     const urls = $('#set-starts').value.split(/\r?\n/).map((x) => x.trim()).filter((x) => /^https?:\/\//.test(x));
     const key = $('#set-gbkey').value.trim();
     if (key && !/^gbk_[0-9a-f]{32}_\d+_[\w-]{32}$/.test(key)) return toast('Clé GB Browser invalide : copie-la depuis le site (Comptes & GB Browser)', 'err');
-    await gb.invoke('settings:save', { gbUrl: $('#set-gb').value.trim() || 'https://app.groupebarbaray.com', startUrls: urls.length ? urls : ['https://www.vinted.fr/about?d=j#d=j', 'https://www.vinted.fr/'], ...(key ? { gbKey: key } : {}) });
+    await gb.invoke('settings:save', { gbUrl: $('#set-gb').value.trim() || 'https://app.groupebarbaray.com', startUrls: urls.length ? urls : ['https://www.google.fr/'], ...(key ? { gbKey: key } : {}) });
     delete S.drafts['set-gb']; delete S.drafts['set-starts']; delete S.drafts['set-gbkey'];
     toast('Enregistré', 'ok');
     if (key) { const r = await gb.invoke('gb:push'); toast(r.ok ? 'Comptes envoyés au site ✅' : `Envoi impossible : ${r.error}`, r.ok ? 'ok' : 'err'); }
@@ -1692,6 +1708,13 @@ function goPage(page) {
   if (page === 'health') { loadRam(); if (S.data.settings.hasDotbToken) loadDotb('/accounts'); }
 }
 setInterval(() => { if (S.page === 'health') loadRam(); if (S.page === 'accounts') render(); }, 30000);
+// Chrono du warm (« 03:12 / 15:00 ») : mis à jour chaque seconde sans redessiner la page
+function chronoText(start, min) {
+  const el = Math.max(0, Math.floor((Date.now() - start) / 1000)), tot = min * 60;
+  const f = (s) => `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+  return `${f(Math.min(el, tot))} / ${f(tot)}`;
+}
+setInterval(() => { document.querySelectorAll('.warm-chrono').forEach((e) => { e.textContent = '⏱ ' + chronoText(+e.dataset.start, +e.dataset.min); }); }, 1000);
 
 document.addEventListener('click', (e) => {
   const inMenu = e.target.closest('.menu');

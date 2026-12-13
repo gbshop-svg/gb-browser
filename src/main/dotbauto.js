@@ -81,7 +81,14 @@ async function startAutomations(cdp, { keys = ['likes', 'agent', 'orders', 'brid
   const rangeLabel = RANGE_LABELS[range] || '2 h';
   const { sessionId } = await openDotbTab(cdp, pageUrl);
   const h = new Human(cdp, sessionId);
-  const ready = await waitFor(h, `!!document.body && /automatisations/i.test(document.body.innerText) && document.querySelectorAll('button').length > 3`, 25000);
+  // 13/12 (Raphaël : « des fois ça ne lance pas, je retrouve la page sur Dressing ») — DotB rouvre la DERNIÈRE section vue
+  // (souvent « Dressing » après une hausse de prix) : le menu peut être replié et le mot « Automatisations » absent.
+  // On accepte donc toute page DotB chargée, puis on navigue vers Automatisations plus bas.
+  let ready = await waitFor(h, `!!document.body && /automatisations|dressing|smart agent|menu/i.test(document.body.innerText) && document.querySelectorAll('button').length > 3`, 25000);
+  if (!ready) {
+    await cdp.send('Page.navigate', { url: (pageUrl || DOTB_PAGE) + '#/automations' }, sessionId).catch(() => {});
+    ready = await waitFor(h, `!!document.body && document.querySelectorAll('button').length > 3`, 20000);
+  }
   if (!ready) throw new Error('la page DotB ne s’affiche pas (es-tu connecté à DotB dans ce profil ?)');
   // DotB peut s'ouvrir sur une autre section (Dressing…) : on va sur « Automatisations » et on vérifie
   // que les cartes (Smart Agent v2, Bridge…) sont bien affichées avant de continuer.
@@ -283,7 +290,18 @@ async function cleanTabs(cdp) {
 }
 
 async function bulkRaise(cdp, { percent = 10, count = 20, round = true, dryRun = true, search = '', titles = [], log = () => {}, pageUrl } = {}) {
-  try { return await bulkRaiseInner(cdp, { percent, count, round, dryRun, search, titles, log, pageUrl }); } finally { await closeBlankTabs(cdp); }
+  try { return await bulkRaiseInner(cdp, { percent, count, round, dryRun, search, titles, log, pageUrl }); } finally {
+    await closeBlankTabs(cdp);
+    // 13/12 : on remet la page DotB sur « Automatisations » (sinon elle rouvre sur « Dressing » au prochain lancement)
+    if (!dryRun) await backToAutomations(cdp, pageUrl).catch(() => {});
+  }
+}
+async function backToAutomations(cdp, pageUrl) {
+  const { sessionId } = await openDotbTab(cdp, pageUrl);
+  const h = new Human(cdp, sessionId);
+  await sleep(1500);
+  const clicked = await h.clickEl(`() => [...document.querySelectorAll('button, a, [role=tab], [role=menuitem], [data-sidebar=menu-button]')].filter((el) => el.getClientRects().length && /^automatisations?$/i.test((el.innerText || '').trim())).pop() || null`).catch(() => false);
+  if (!clicked) await cdp.send('Page.navigate', { url: (pageUrl || DOTB_PAGE) + '#/automations' }, sessionId).catch(() => {});
 }
 async function bulkRaiseInner(cdp, { percent, count, round, dryRun, search, titles, log, pageUrl }) {
   const steps = []; const shots = [];
