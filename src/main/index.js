@@ -689,6 +689,8 @@ async function runDotbAuto(id, { force = false } = {}) {
     // tout de suite, puis encore un peu après (DotB ouvre parfois un onglet Vinted en démarrant ses flux).
     await bringDotbFront(c).catch(() => {});
     for (const ms of [20e3, 60e3, 180e3]) setTimeout(() => refrontDotb(id).catch(() => {}), ms);
+    // 2.9.47 : l'onglet Google de l'ouverture ne sert plus une fois DotB lancé (Vinted ouvert par DotB) → fermé
+    if (!bad) { const n = await dotbauto.closeGoogleTabs(c).catch(() => 0); if (n) log(`${pcode(p)} : onglet Google fermé (DotB lancé)`, 'info'); }
     return { ok: true, res };
   } catch (e) {
     log(`${pcode(p)} : démarrage DotB impossible — ${e.message}`, 'error');

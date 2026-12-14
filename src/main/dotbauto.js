@@ -289,6 +289,23 @@ async function cleanTabs(cdp) {
   return closed;
 }
 
+// 2.9.47 (14/12, Raphaël : « ça garde google.com ouvert ») — une fois DotB démarré (qui a ouvert Vinted), l'onglet Google
+// de l'ouverture du profil ne sert plus : on le ferme (RAM). Jamais s'il ne reste qu'un onglet.
+async function closeGoogleTabs(cdp) {
+  let closed = 0;
+  try {
+    const { targetInfos } = await cdp.send('Target.getTargets');
+    const pages = targetInfos.filter((x) => x.type === 'page');
+    let left = pages.length;
+    for (const t of pages) {
+      if (/^https?:\/\/(www\.)?google\.[a-z.]+\/?(\?|#|$|webhp|search)/i.test(t.url || '') && left > 1) {
+        await cdp.send('Target.closeTarget', { targetId: t.targetId }).catch(() => {}); left--; closed++;
+      }
+    }
+  } catch { /* ignore */ }
+  return closed;
+}
+
 async function bulkRaise(cdp, { percent = 10, count = 20, round = true, dryRun = true, search = '', titles = [], log = () => {}, pageUrl } = {}) {
   try { return await bulkRaiseInner(cdp, { percent, count, round, dryRun, search, titles, log, pageUrl }); } finally {
     await closeBlankTabs(cdp);
@@ -476,4 +493,4 @@ async function bulkRaiseInner(cdp, { percent, count, round, dryRun, search, titl
   return { ok: true, picked, steps, shots };
 }
 
-module.exports = { bulkRaise, cleanTabs, cardJs, startAutomations, stopAutomations, diagnose, DOTB_PAGE, DOTB_EXT_ID };
+module.exports = { bulkRaise, cleanTabs, closeGoogleTabs, cardJs, startAutomations, stopAutomations, diagnose, DOTB_PAGE, DOTB_EXT_ID };
