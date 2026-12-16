@@ -479,6 +479,7 @@ async function openProfile(id, { force = false, url = null, headless = false, no
   if (p.sourcing) noDotb = true; // profil Sourcing SHEIN : pas de DotB
   if (noDotb) noDotbSessions.add(id); else noDotbSessions.delete(id);
   if (headless) headlessIds.add(id); else headlessIds.delete(id);
+  for (const e of store.extensions) if (e.enabled && fs.existsSync(e.path)) exts.fixDefaultLocale(e.path); // 2.9.48 : « default_locale » manquant
   const extPaths = store.extensions.filter((e) => e.enabled && fs.existsSync(e.path) && !(noDotb && e.webstoreId === DOTB_EXT_ID) && (!e.gbSourcing || p.sourcing)).map((e) => e.path);
   if (store.settings.memorySaver !== false && !headless) extPaths.push(assetPath('gb-helper'));
   if (extPaths.length) {
@@ -1388,6 +1389,43 @@ async function gbCommandsTick() {
   gbCmdBusy = true;
   try {
     for (const c of r.commands) {
+      if (c.action === 'soldes') {
+        // 2.9.49 : lecture seule du Porte-monnaie Vinted (disponible / en attente) dans chaque profil Vinted ouvert
+        const out = {};
+        for (const p of resolveProfiles(c.profils)) {
+          if (!(await portAlive(portOf(p)))) { out[pcode(p)] = { erreur: 'profil fermé' }; continue; }
+          let cdp = null, targetId = null;
+          try {
+            cdp = await CDP.forPort(portOf(p));
+            ({ targetId } = await cdp.send('Target.createTarget', { url: 'about:blank', background: true }));
+            const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+            await cdp.send('Page.navigate', { url: 'https://www.vinted.fr/wallet/balance' }, sessionId).catch(() => {});
+            let res = { erreur: 'solde illisible' };
+            for (let a = 0; a < 8; a++) {
+              await sleep(2000);
+              const r2 = await cdp.send('Runtime.evaluate', { returnByValue: true, expression: `(() => {
+                const t = (document.body && document.body.innerText || '').replace(/\\u202f|\\u00a0/g, ' ');
+                const num = (s) => s ? parseFloat(s.replace(/\\s/g, '').replace(',', '.')) : null;
+                const d = t.match(/([\\d\\s.,]+)\\s*€\\s*\\n?\\s*Montant disponible/i) || t.match(/Montant disponible\\s*:?\\s*([\\d\\s.,]+)\\s*€/i);
+                const w = t.match(/Montant en attente\\s*\\n?\\s*([\\d\\s.,]+)\\s*€/i);
+                if (!d && !w) return /connecte|se connecter|log in/i.test(t) ? { erreur: 'Vinted déconnecté' } : null;
+                return { dispo: d ? num(d[1]) : 0, attente: w ? num(w[1]) : 0 };
+              })()` }, sessionId).catch(() => null);
+              const v = r2 && r2.result && r2.result.value;
+              if (v) { res = v; break; }
+            }
+            out[pcode(p)] = res;
+          } catch (e) { out[pcode(p)] = { erreur: e.message.slice(0, 80) }; }
+          finally {
+            if (cdp && targetId) await cdp.send('Target.closeTarget', { targetId }).catch(() => {});
+            if (cdp) cdp.close();
+          }
+          await sleep(1500);
+        }
+        log(`Soldes Vinted relevés : ${Object.keys(out).length} profil(s)`, 'info');
+        await fetch(`${base}/api/gb/commands`, { method: 'POST', headers, body: JSON.stringify({ id: c.id, ok: true, result: JSON.stringify(out) }) }).catch(() => {});
+        continue;
+      }
       const ps = resolveProfiles(c.profils);
       const done = [];
       log(`Ordre du site : ${c.action} ${ps.map(pcode).join(', ') || '(aucun profil reconnu)'}`, 'info');

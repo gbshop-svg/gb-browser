@@ -91,6 +91,22 @@ function readManifest(dir) {
   try { return JSON.parse(fs.readFileSync(mf, 'utf8').replace(/^﻿/, '')); } catch { return null; }
 }
 
+// 2.9.48 : Chrome/Brave refusent une extension qui a un dossier _locales sans « default_locale » dans le manifeste
+// (erreur « Localisation utilisée, mais les paramètres régionaux par défaut n'ont pas été indiqués »). On le complète.
+function fixDefaultLocale(dir) {
+  try {
+    const mf = path.join(dir, 'manifest.json');
+    const m = readManifest(dir);
+    const ld = path.join(dir, '_locales');
+    if (!m || m.default_locale || !fs.existsSync(ld)) return false;
+    const have = fs.readdirSync(ld).filter((n) => fs.existsSync(path.join(ld, n, 'messages.json')));
+    if (!have.length) { fs.rmSync(ld, { recursive: true, force: true }); return true; }
+    m.default_locale = ['en', 'fr', 'en_US'].find((x) => have.includes(x)) || have[0];
+    fs.writeFileSync(mf, JSON.stringify(m, null, 2));
+    return true;
+  } catch { return false; }
+}
+
 function resolveName(dir, manifest) {
   let name = manifest.name || path.basename(dir);
   const m = /^__MSG_(.+)__$/.exec(name);
@@ -129,6 +145,7 @@ async function installFromBuffer(buf, dest) {
   }
   // Chrome refuse de charger une extension décompressée qui contient _metadata
   fs.rmSync(path.join(root, '_metadata'), { recursive: true, force: true });
+  fixDefaultLocale(root);
   const manifest = readManifest(root);
   if (key && manifest && !manifest.key) {
     manifest.key = key.toString('base64');
@@ -140,4 +157,4 @@ async function installFromBuffer(buf, dest) {
   return { manifest, extId: key ? idFromKey(key) : null };
 }
 
-module.exports = { webstoreId, crxUrl, installFromBuffer, readManifest, resolveName, idFromKey, parseCrx };
+module.exports = { webstoreId, crxUrl, installFromBuffer, readManifest, resolveName, idFromKey, parseCrx, fixDefaultLocale };
