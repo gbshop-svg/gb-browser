@@ -1401,6 +1401,70 @@ async function gbCommandsTick() {
             const res = await openProfile(p.id, p.sourcing ? { url: 'https://fr.shein.com/' } : {});
             done.push(res && res.ok === false ? `${pcode(p)} : ${res.error}` : `${pcode(p)} ouvert`);
             await sleep(25000);
+          } else if (c.action === 'ouvrir_page') {
+            // 2.9.48 : page Vinted demandée par GB SHOP. Pour un transfert (wallet/payouts/new), le montant est prérempli
+            // avec TOUT le solde disponible, mais le bouton « Transférer vers un compte bancaire » reste à cliquer à la main.
+            const url = String(c.url || '');
+            if (!/^https:\/\/www\.vinted\.fr\//.test(url)) { done.push(`${pcode(p)} : adresse refusée`); continue; }
+            if (!(await portAlive(portOf(p)))) {
+              const res = await openProfile(p.id, {});
+              if (res && res.ok === false) { done.push(`${pcode(p)} : ${res.error}`); continue; }
+              await sleep(25000);
+            }
+            const cdp = await CDP.forPort(portOf(p));
+            try {
+              const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
+              const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+              await cdp.send('Page.navigate', { url }, sessionId).catch(() => {});
+              await cdp.send('Target.activateTarget', { targetId }).catch(() => {});
+              if (/\/wallet\/payouts\/new/.test(url)) {
+                let note = 'montant non prérempli (remplis-le à la main)';
+                for (let a = 0; a < 8; a++) {
+                  await sleep(2500);
+                  const r = await cdp.send('Runtime.evaluate', { returnByValue: true, expression: `(() => {
+                    const m = (document.body && document.body.innerText || '').match(/Montant disponible\\s*:?\\s*([\\d\\s\\u202f.,]+)\\s*€/i);
+                    if (!m) return { wait: true };
+                    const n = parseFloat(m[1].replace(/[\\s\\u202f]/g, '').replace(',', '.'));
+                    if (!(n > 0)) return { zero: true };
+                    const inp = [...document.querySelectorAll('input')].find((i) => i.offsetParent && i.type !== 'hidden' && i.type !== 'checkbox' && i.type !== 'radio');
+                    if (!inp) return { wait: true };
+                    inp.focus(); inp.select();
+                    return { amount: n.toFixed(2).replace('.', ',') };
+                  })()` }, sessionId).catch(() => null);
+                  const v = r && r.result && r.result.value;
+                  if (!v || v.wait) continue;
+                  if (v.zero) { note = 'solde disponible : 0 €'; break; }
+                  await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 }, sessionId).catch(() => {});
+                  await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 }, sessionId).catch(() => {});
+                  await cdp.send('Input.insertText', { text: v.amount }, sessionId).catch(() => {});
+                  note = `${v.amount} € prêts — clique « Transférer vers un compte bancaire »`;
+                  if (c.confirm) {
+                    // 2.9.48 : transfert validé à la demande de GB SHOP (bouton « Transférer tout », confirmé dans GB SHOP).
+                    // Uniquement si le champ contient bien tout le solde ; si Vinted demande une vérification, on s'arrête.
+                    await sleep(1200);
+                    const k = await cdp.send('Runtime.evaluate', { returnByValue: true, expression: `(() => {
+                      const inp = document.activeElement && document.activeElement.tagName === 'INPUT' ? document.activeElement : null;
+                      const val = inp ? parseFloat(String(inp.value).replace(/[^\\d,.]/g, '').replace(',', '.')) : NaN;
+                      if (!(Math.abs(val - ${Number(v.amount.replace(',', '.'))}) < 0.005)) return 'montant différent (' + (inp ? inp.value : '?') + ')';
+                      const b = [...document.querySelectorAll('button')].find((x) => /Transférer vers un compte bancaire/i.test(x.innerText || '') && !x.disabled);
+                      if (!b) return 'bouton Transférer introuvable';
+                      b.click(); return 'ok';
+                    })()` }, sessionId).catch(() => null);
+                    const kv = k && k.result && k.result.value;
+                    if (kv !== 'ok') { note = `${v.amount} € préremplis, pas validé : ${kv || 'erreur'} — termine à la main`; break; }
+                    await sleep(6000);
+                    const after = await cdp.send('Runtime.evaluate', { returnByValue: true, expression: `(location.href + ' | ' + (document.body && document.body.innerText || '').slice(0, 1500))` }, sessionId).catch(() => null);
+                    const txt = String(after && after.result && after.result.value || '');
+                    if (/vérifi|code|SMS|identit|authentif|confirme ton/i.test(txt) && /payouts\/new/.test(txt)) note = `${v.amount} € : Vinted demande une vérification — à faire à la main dans l'onglet ouvert`;
+                    else if (/erreur|impossible|échou/i.test(txt) && /payouts\/new/.test(txt)) note = `${v.amount} € : Vinted a refusé le transfert — regarde l'onglet ouvert`;
+                    else note = `${v.amount} € transférés (validé) — vérifie dans l'Historique du porte-monnaie`;
+                  }
+                  break;
+                }
+                done.push(`${pcode(p)} : ${note}`);
+              } else done.push(`${pcode(p)} : page ouverte`);
+              await cdp.send('Target.detachFromTarget', { sessionId }).catch(() => {});
+            } finally { cdp.close(); }
           } else if (c.action === 'relancer') {
             if (open) { await closeProfile(p.id, { quiet: true, keepInList: true }); await sleep(5000); }
             const res = await openProfile(p.id, p.sourcing ? { url: 'https://fr.shein.com/' } : {});
