@@ -1464,7 +1464,10 @@ async function gbCommandsTick() {
                     if (!m) return { wait: true };
                     const n = parseFloat(m[1].replace(/[\\s\\u202f]/g, '').replace(',', '.'));
                     if (!(n > 0)) return { zero: true };
-                    const inp = [...document.querySelectorAll('input')].find((i) => i.offsetParent && i.type !== 'hidden' && i.type !== 'checkbox' && i.type !== 'radio');
+                    // 2.9.49 : le champ du MONTANT (sous « Montant du transfert »), jamais la barre de recherche du haut
+                    const vis = [...document.querySelectorAll('input')].filter((i) => i.offsetParent && !/hidden|checkbox|radio|search/.test(i.type) && !i.closest('header, [role=search], form[action*=catalog]') && !/recherch|search/i.test((i.placeholder || '') + (i.name || '') + (i.id || '')));
+                    const near = (i) => { let e = i; for (let k = 0; k < 6 && e; k++, e = e.parentElement) if (/Montant du transfert/i.test(e.innerText || '')) return true; return false; };
+                    const inp = vis.find(near) || vis.find((i) => /€/.test((i.value || '') + (i.placeholder || '')));
                     if (!inp) return { wait: true };
                     inp.focus(); inp.select();
                     return { amount: n.toFixed(2).replace('.', ',') };
@@ -1481,7 +1484,8 @@ async function gbCommandsTick() {
                     // Uniquement si le champ contient bien tout le solde ; si Vinted demande une vérification, on s'arrête.
                     await sleep(1200);
                     const k = await cdp.send('Runtime.evaluate', { returnByValue: true, expression: `(() => {
-                      const inp = document.activeElement && document.activeElement.tagName === 'INPUT' ? document.activeElement : null;
+                      let inp = document.activeElement && document.activeElement.tagName === 'INPUT' ? document.activeElement : null;
+                      if (inp) { let e = inp, ok = false; for (let k = 0; k < 6 && e; k++, e = e.parentElement) if (/Montant du transfert/i.test(e.innerText || '')) ok = true; if (!ok) return 'mauvais champ rempli'; }
                       const val = inp ? parseFloat(String(inp.value).replace(/[^\\d,.]/g, '').replace(',', '.')) : NaN;
                       if (!(Math.abs(val - ${Number(v.amount.replace(',', '.'))}) < 0.005)) return 'montant différent (' + (inp ? inp.value : '?') + ')';
                       const b = [...document.querySelectorAll('button')].find((x) => /Transférer vers un compte bancaire/i.test(x.innerText || '') && !x.disabled);
