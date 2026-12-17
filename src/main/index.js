@@ -663,10 +663,11 @@ async function afterLaunch(id, pages, geo) {
 async function runDotbAuto(id, { force = false } = {}) {
   const p = findProfile(id);
   if (!p || !(await portAlive(portOf(p)))) return { ok: false, error: 'Profil fermé' };
-  if (prudenceActive(p) && !force) {
-    log(`${pcode(p)} : en prudence jusqu’à ${new Date(p.prudence.until).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' })} — automatisations DotB non relancées`, 'warn');
-    return { ok: false, error: 'Compte en prudence : automatisations DotB en pause' };
-  }
+  // 2.9.53 (Raphaël : « la prudence ne doit pas empêcher DotB de se lancer ») — en prudence, DotB démarre quand même
+  // (pont + commandes + Smart Agent) ; seuls les messages aux likes restent coupés. Les publications, elles, sont
+  // bloquées côté GB SHOP pendant la pause.
+  const prud = prudenceActive(p) && !force;
+  if (prud) log(`${pcode(p)} : en prudence jusqu’à ${new Date(p.prudence.until).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' })} — DotB lancé sans les messages aux likes`, 'warn');
   if (!store.extensions.find((e) => e.webstoreId === DOTB_EXT_ID && e.enabled)) return { ok: false, error: 'Extension DotB non installée ou désactivée' };
   if (noDotbSessions.has(id)) return { ok: false, error: 'Profil ouvert pour le warm (sans DotB) : rouvre-le pour lancer DotB' };
   if (String(busy.get(id) || '').startsWith('Warm')) {
@@ -679,7 +680,7 @@ async function runDotbAuto(id, { force = false } = {}) {
   broadcast();
   const c = await CDP.forPort(portOf(p));
   try {
-    const res = await dotbauto.startAutomations(c, { log: (m) => log(`${pcode(p)} DotB · ${m}`, 'warn'), range: store.settings.dotbRange || '2h' });
+    const res = await dotbauto.startAutomations(c, { ...(prud ? { keys: ['agent', 'orders', 'bridge'] } : {}), log: (m) => log(`${pcode(p)} DotB · ${m}`, 'warn'), range: store.settings.dotbRange || '2h' });
     const txt = Object.entries(res).map(([k, v]) => `${{ likes: 'Likes', agent: 'Smart Agent', orders: 'Commandes', bridge: 'Bridge' }[k]} : ${v}`).join(' · ');
     const bad = Object.values(res).some((v) => !/démarré|déjà actif/.test(v));
     log(`${pcode(p)} automatisations DotB — ${txt}`, bad ? 'warn' : 'success');
@@ -2044,7 +2045,7 @@ const dotbDownSince = new Map(); const dotbHeal = new Map(); let dotbHealBusy = 
 async function dotbAutoHeal(prof, on, label) {
   const id = prof.id;
   if (on) { dotbDownSince.delete(id); const h = dotbHeal.get(id); if (h && h.step) { log(`${pcode(prof)} : DotB de nouveau en ligne`, 'success'); dotbHeal.set(id, { ...h, step: 0 }); } return; }
-  if (!prof.dotbAuto || !openSet.has(id) || launching.has(id) || prudenceActive(prof) || (nightOn() && inNight())) { dotbDownSince.delete(id); return; }
+  if (!prof.dotbAuto || !openSet.has(id) || launching.has(id) || (nightOn() && inNight())) { dotbDownSince.delete(id); return; } // 2.9.53 : surveillé aussi en prudence
   const now = Date.now();
   if (!dotbDownSince.has(id)) { dotbDownSince.set(id, now); return; }
   if (now - dotbDownSince.get(id) < 6 * 60e3) return;
