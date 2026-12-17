@@ -1499,7 +1499,12 @@ async function gbCommandsTick() {
                     const txt = String(after && after.result && after.result.value || '');
                     if (/vérifi|code|SMS|identit|authentif|confirme ton/i.test(txt) && /payouts\/new/.test(txt)) note = `${v.amount} € : Vinted demande une vérification — à faire à la main dans l'onglet ouvert`;
                     else if (/erreur|impossible|échou/i.test(txt) && /payouts\/new/.test(txt)) note = `${v.amount} € : Vinted a refusé le transfert — regarde l'onglet ouvert`;
-                    else note = `${v.amount} € transférés (validé) — vérifie dans l'Historique du porte-monnaie`;
+                    else {
+                      note = `${v.amount} € transférés (validé) — onglet fermé, vérifie dans l'Historique du porte-monnaie`;
+                      // 2.9.51 : transfert validé → l'onglet se ferme tout seul 10 s après (on le garde ouvert en cas de vérification ou d'erreur)
+                      await sleep(10000);
+                      await cdp.send('Target.closeTarget', { targetId }).catch(() => {});
+                    }
                   }
                   break;
                 }
@@ -1994,7 +1999,7 @@ async function gbPush(manual = false) {
     const mem = os.totalmem(), free = os.freemem();
     const res = await fetch(`${base}/api/gb/accounts`, {
       method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
-      body: JSON.stringify({ version: app.getVersion(), machine: os.hostname().slice(0, 40), ram: { used: Math.round((mem - free) / 1048576), total: Math.round(mem / 1048576) }, accounts: gbAccountsPayload() }),
+      body: JSON.stringify({ version: app.getVersion(), dotbExt: (() => { const e = store.extensions.find((x) => x.webstoreId === DOTB_EXT_ID); return { version: e ? e.version : null, latest: dotbUpd.latest, updatedAt: dotbUpd.updatedAt, from: dotbUpd.from, pending: dotbUpd.pending.length, lastCheck: dotbUpd.lastCheck, error: dotbUpd.error }; })(), machine: os.hostname().slice(0, 40), ram: { used: Math.round((mem - free) / 1048576), total: Math.round(mem / 1048576) }, accounts: gbAccountsPayload() }),
       signal: AbortSignal.timeout(15000),
     });
     const j = await res.json().catch(() => ({}));
@@ -2568,6 +2573,58 @@ async function ensureDotb(force = false) {
     dotbInstalling = false;
     broadcast();
   }
+}
+
+// ── 2.9.52 (Raphaël : « des comptes restreints car la mise à jour DotB a pris trop de temps ») ──
+// Toutes les 30 min : dernière version de l'extension DotB sur le Chrome Web Store ; si elle est plus récente que celle
+// installée, on l'installe (même ID → la session DotB des profils est gardée) puis on relance les profils Vinted ouverts
+// UN PAR UN (75 s d'écart) pour qu'ils la chargent. Les profils occupés (warm, publication…) sont relancés au passage suivant.
+let dotbUpd = { busy: false, pending: [], lastCheck: null, latest: null, updatedAt: null, from: null, to: null, error: null };
+const verCmp = (a, b) => { const x = String(a || '0').split('.').map(Number), y = String(b || '0').split('.').map(Number); for (let i = 0; i < Math.max(x.length, y.length); i++) { const d = (x[i] || 0) - (y[i] || 0); if (d) return d > 0 ? 1 : -1; } return 0; };
+async function dotbLatestVersion() {
+  const url = `https://clients2.google.com/service/update2/crx?response=updatecheck&acceptformat=crx2,crx3&prodversion=131.0.0.0&x=id%3D${DOTB_EXT_ID}%26v%3D0.0.0%26uc`;
+  const xml = (await downloadBuffer(url)).toString('utf8');
+  const m = /<updatecheck[^>]*\bversion="([\d.]+)"/.exec(xml);
+  return m ? m[1] : null;
+}
+async function dotbAutoUpdate() {
+  if (store.settings.dotbAutoUpdate === false || dotbUpd.busy) return;
+  dotbUpd.busy = true;
+  try {
+    const existing = store.extensions.find((e) => e.webstoreId === DOTB_EXT_ID);
+    if (!existing) return;
+    const latest = await dotbLatestVersion();
+    dotbUpd.lastCheck = new Date().toISOString(); dotbUpd.latest = latest; dotbUpd.error = null;
+    if (latest && verCmp(latest, existing.version) > 0) {
+      const from = existing.version;
+      log(`DotB : nouvelle version ${latest} (installée : ${from}) — mise à jour automatique`, 'info');
+      const r = await ensureDotb(true);
+      if (r && r.ok) {
+        dotbUpd.updatedAt = new Date().toISOString(); dotbUpd.from = from; dotbUpd.to = r.version || latest;
+        dotbUpd.pending = store.profiles.filter((p) => !p.sourcing && openSet.has(p.id)).map((p) => p.id);
+        log(`DotB ${from} → ${dotbUpd.to} installée : ${dotbUpd.pending.length} profil(s) ouvert(s) vont être relancés un par un`, 'success');
+        gbPush().catch(() => {});
+      }
+    }
+    // Relance progressive des profils ouverts (ceux qui ne sont pas occupés)
+    const todo = [...dotbUpd.pending];
+    for (const id of todo) {
+      const p = findProfile(id);
+      if (!p || !openSet.has(id)) { dotbUpd.pending = dotbUpd.pending.filter((x) => x !== id); continue; }
+      if (busy.has(id) || launching.has(id)) continue; // repris au passage suivant
+      log(`${pcode(p)} : relance pour charger DotB ${dotbUpd.to}`, 'info');
+      await closeProfile(id, { quiet: true, keepInList: true }).catch(() => {});
+      await sleep(5000);
+      await openProfile(id).catch(() => {});
+      dotbUpd.pending = dotbUpd.pending.filter((x) => x !== id);
+      broadcast();
+      await sleep(75000);
+    }
+    if (dotbUpd.to && !dotbUpd.pending.length && dotbUpd.updatedAt && !dotbUpd.doneLogged) { dotbUpd.doneLogged = true; log(`DotB ${dotbUpd.to} : tous les profils ouverts ont été relancés`, 'success'); }
+  } catch (e) {
+    dotbUpd.error = e.message;
+    log(`DotB : vérification de mise à jour impossible — ${e.message}`, 'warn');
+  } finally { dotbUpd.busy = false; }
 }
 
 // ── Import depuis Scalency (dossiers de profils Brave, ex. C:\\Profiles\\P002) ──
@@ -3307,6 +3364,7 @@ app.whenReady().then(() => {
   setTimeout(() => syncGbExtension().catch(() => {}), 90e3);
   setInterval(() => syncGbExtension().catch(() => {}), 30 * 60e3); // nouvelle version sur le site → installée en 30 min max
   setInterval(() => gbCommandsTick().catch(() => {}), 60e3); // ordres du connecteur Claude
+  setTimeout(() => dotbAutoUpdate().catch(() => {}), 2 * 60e3); setInterval(() => dotbAutoUpdate().catch(() => {}), 30 * 60e3); // 2.9.52 : mise à jour auto de DotB
   // Nouvelles fenêtres ouvertes dans un profil : on leur remet l'icône Vinted
   setInterval(() => { for (const id of openSet) applyTaskbarIcon(id).catch(() => {}); }, 15000);
   setTimeout(() => gbPush().catch(() => {}), 45000);
