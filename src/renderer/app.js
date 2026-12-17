@@ -1708,13 +1708,13 @@ function goPage(page) {
   if (page === 'health') { loadRam(); if (S.data.settings.hasDotbToken) loadDotb('/accounts'); }
 }
 setInterval(() => { if (S.page === 'health') loadRam(); if (S.page === 'accounts') render(); }, 30000);
-// Chrono du warm (« 03:12 / 15:00 ») : mis à jour chaque seconde sans redessiner la page
+// Chrono du warm (« 3 / 15 min ») — 2.9.54 (Raphaël : « minute par minute, sinon ça rame ») : affiché en minutes,
+// rafraîchi une fois par minute au lieu de chaque seconde.
 function chronoText(start, min) {
-  const el = Math.max(0, Math.floor((Date.now() - start) / 1000)), tot = min * 60;
-  const f = (s) => `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
-  return `${f(Math.min(el, tot))} / ${f(tot)}`;
+  const el = Math.max(0, Math.floor((Date.now() - start) / 60000));
+  return `${Math.min(el, min)} / ${min} min`;
 }
-setInterval(() => { document.querySelectorAll('.warm-chrono').forEach((e) => { e.textContent = '⏱ ' + chronoText(+e.dataset.start, +e.dataset.min); }); }, 1000);
+setInterval(() => { document.querySelectorAll('.warm-chrono').forEach((e) => { e.textContent = '⏱ ' + chronoText(+e.dataset.start, +e.dataset.min); }); }, 60000);
 
 document.addEventListener('click', (e) => {
   const inMenu = e.target.closest('.menu');
