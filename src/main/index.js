@@ -345,7 +345,7 @@ async function realHardware() {
   return realHw;
 }
 async function ensureFingerprint(p) {
-  if (p.fp && p.fp.v === 3) return p.fp; // v3 (11/12) : + signature canvas/audio propre à chaque profil (les v2 sont recréées, mêmes cœurs)
+  if (p.fp && (p.fp.v === 3 || p.fp.v === 4)) return p.fp; // v3/v4 (11/12 → 18/12) : signature canvas/audio + « Mac virtuel » par profil ; v3 existantes gardées telles quelles, nouveaux profils en v4
   p.fp = FP.generate(p.id + ':' + p.createdAt, { ...(await realHardware()), platform: process.platform });
   save();
   log(`${pcode(p)} : empreinte créée — ${p.fp.mac ? 'vrai Mac (écran et carte graphique réels)' : `écran ${p.fp.screen.width}×${p.fp.screen.height}`}, ${p.fp.cores} cœurs, ${p.fp.memory} Go${p.fp.gpu ? ', ' + (p.fp.gpu.renderer.replace(/^ANGLE \(|, D3D11\)$/g, '').split(',')[1] || '').trim() : ''}`);
@@ -1390,6 +1390,50 @@ async function gbCommandsTick() {
   gbCmdBusy = true;
   try {
     for (const c of r.commands) {
+      if (c.action === 'supprimer') {
+        // 2.9.55 (Raphaël : « régler le ménage ») — annonces que DotB ne sait plus supprimer : GB Browser les supprime
+        // lui-même sur Vinted, dans le profil du compte (page de l'annonce → Supprimer → confirmation), une par une.
+        const out = {};
+        const p = resolveProfiles(c.profils)[0];
+        const ids = (Array.isArray(c.items) ? c.items : []).map((x) => Number(x && x.v)).filter((n) => n > 0).slice(0, 10);
+        if (!p) { for (const v of ids) out[v] = 'profil introuvable'; }
+        else {
+          if (!(await portAlive(portOf(p)))) { await openProfile(p.id, {}).catch(() => {}); await sleep(25000); }
+          for (const v of ids) {
+            let cdp = null, targetId = null;
+            try {
+              cdp = await CDP.forPort(portOf(p));
+              ({ targetId } = await cdp.send('Target.createTarget', { url: 'about:blank', background: true }));
+              const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+              const ev = async (expr) => { const r = await cdp.send('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true }, sessionId).catch(() => null); return r && r.result ? r.result.value : null; };
+              // 2.9.55 : on laisse la page se charger complètement (jusqu'à 20 s) avant d'agir, pour ne pas faire planter le profil
+              const waitReady = async () => { for (let k = 0; k < 20; k++) { await sleep(1000); if (await ev(`document.readyState === 'complete' && document.querySelectorAll('button').length > 3`)) break; } await sleep(2000); };
+              await cdp.send('Page.navigate', { url: `https://www.vinted.fr/items/${v}` }, sessionId).catch(() => {});
+              await waitReady();
+              const gone = `(() => { const t = (document.body && document.body.innerText) || ''; return /n'existe plus|n’existe plus|introuvable|page n'existe pas|a été supprimé/i.test(t) || /\/catalog|\/member\//.test(location.pathname) && !/\/items\//.test(location.pathname); })()`;
+              if (await ev(gone)) { out[v] = 'ok'; continue; } // déjà supprimée
+              const clickDel = `(() => { const b = [...document.querySelectorAll('button, a[role=button]')].find((x) => /^\\s*supprimer\\s*$/i.test(x.innerText || '') && x.offsetParent); if (!b) return false; b.click(); return true; })()`;
+              if (!(await ev(clickDel))) { out[v] = 'bouton Supprimer introuvable (annonce pas à ce compte ?)'; continue; }
+              await sleep(4000); // fenêtre de confirmation
+              const confirm = `(() => { const dlg = document.querySelector('[role=dialog], [data-testid*=modal], .web_ui__Dialog__dialog') || document.body; const b = [...dlg.querySelectorAll('button')].filter((x) => x.offsetParent && /supprimer|confirmer/i.test(x.innerText || '') && !/annuler/i.test(x.innerText || '')).pop(); if (!b) return false; b.click(); return true; })()`;
+              await ev(confirm);
+              await sleep(8000); // le temps que Vinted enregistre la suppression
+              await cdp.send('Page.navigate', { url: `https://www.vinted.fr/items/${v}` }, sessionId).catch(() => {});
+              await waitReady();
+              out[v] = (await ev(gone)) ? 'ok' : (await ev(`!![...document.querySelectorAll('button')].find((x) => /^\\s*supprimer\\s*$/i.test(x.innerText || '') && x.offsetParent)`)) ? 'toujours en ligne après suppression' : 'à vérifier (page sans bouton Supprimer)';
+            } catch (e) { out[v] = `erreur : ${e.message}`.slice(0, 80); }
+            finally {
+              if (cdp && targetId) await cdp.send('Target.closeTarget', { targetId }).catch(() => {});
+              if (cdp) cdp.close();
+            }
+            await sleep(30000); // 30 s entre deux annonces : un onglet à la fois, le profil respire
+          }
+        }
+        const n = Object.values(out).filter((x) => x === 'ok').length;
+        log(`Ménage · ${p ? pcode(p) : '?'} : ${n}/${ids.length} annonce(s) supprimée(s) sur Vinted`, n === ids.length ? 'success' : 'warn');
+        await fetch(`${base}/api/gb/commands`, { method: 'POST', headers, body: JSON.stringify({ id: c.id, ok: true, result: JSON.stringify(out) }) }).catch(() => {});
+        continue;
+      }
       if (c.action === 'soldes') {
         // 2.9.49 : lecture seule du Porte-monnaie Vinted (disponible / en attente) dans chaque profil Vinted ouvert
         const out = {};
@@ -1687,9 +1731,16 @@ function setPrudence(p, hours, auto = false, reason = '') {
     return;
   }
   p.prudence = { since: new Date().toISOString(), until: new Date(Date.now() + hours * 3600e3).toISOString(), auto, reason };
-  log(`${pcode(p)} : prudence ${Math.round(hours)} h${reason ? ' — ' + reason : ''} (automatisations DotB arrêtées)`, 'warn');
+  // 2.9.56 (Raphaël : « en restriction, DotB doit rester actif, c'est juste les publications ») — on coupe seulement les
+  // messages aux likes : DotB est arrêté puis relancé tout de suite avec pont + commandes + Smart Agent. Les publications
+  // restent bloquées côté GB SHOP pendant la pause.
+  log(`${pcode(p)} : prudence ${Math.round(hours)} h${reason ? ' — ' + reason : ''} (DotB reste actif, publications en pause, likes coupés)`, 'warn');
   save(); broadcast();
-  stopDotbAuto(p.id).catch(() => {});
+  (async () => {
+    await stopDotbAuto(p.id).catch(() => {});
+    await sleep(8000);
+    if (p.dotbAuto && openSet.has(p.id)) await runDotbAuto(p.id).catch(() => {});
+  })();
 }
 
 async function stopDotbAuto(id) {

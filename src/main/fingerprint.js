@@ -41,6 +41,30 @@ function vendorFromId(id) {
   return 'intel';
 }
 
+// Tables de « Mac virtuels » plausibles — chaque profil en pioche un (seedé par son id) et le garde à vie.
+// 18/12 (Raphaël, bans multi-comptes section 4) : sur un seul Mac physique, chaque profil doit ressembler
+// à un Mac DIFFÉRENT (écran + puce + cœurs), au lieu de tous renvoyer la même signature matérielle.
+// Complète le noise canvas/audio sur la partie « machine ». Les chaînes GPU sont au format Chrome Mac
+// moderne : ANGLE (Apple, ANGLE Metal Renderer: Apple MX, Unspecified Version).
+const MAC_MODELS = [
+  { w: 1440, h: 900,  cores: 8,  chip: 'Apple M1' },     // MacBook Air M1
+  { w: 1470, h: 956,  cores: 8,  chip: 'Apple M2' },     // MacBook Air 13" M2
+  { w: 1680, h: 1050, cores: 8,  chip: 'Apple M2' },     // MacBook Air 15" M2
+  { w: 1470, h: 956,  cores: 8,  chip: 'Apple M3' },     // MacBook Air 13" M3
+  { w: 1680, h: 1050, cores: 8,  chip: 'Apple M3' },     // MacBook Air 15" M3
+  { w: 1440, h: 900,  cores: 10, chip: 'Apple M2' },     // MacBook Pro 13" M2
+  { w: 1512, h: 982,  cores: 11, chip: 'Apple M3' },     // MacBook Pro 14" M3
+  { w: 1512, h: 982,  cores: 12, chip: 'Apple M3 Pro' }, // MacBook Pro 14" M3 Pro
+  { w: 1512, h: 982,  cores: 14, chip: 'Apple M3 Max' }, // MacBook Pro 14" M3 Max
+  { w: 1728, h: 1117, cores: 12, chip: 'Apple M3 Pro' }, // MacBook Pro 16" M3 Pro
+  { w: 1728, h: 1117, cores: 16, chip: 'Apple M3 Max' }, // MacBook Pro 16" M3 Max
+  { w: 1920, h: 1080, cores: 8,  chip: 'Apple M3' },     // iMac 24" M3
+  { w: 1920, h: 1080, cores: 8,  chip: 'Apple M2' },     // Mac mini M2
+  { w: 1512, h: 982,  cores: 10, chip: 'Apple M4' },     // MacBook Pro 14" M4
+  { w: 1728, h: 1117, cores: 14, chip: 'Apple M4 Pro' }, // MacBook Pro 16" M4 Pro
+  { w: 1728, h: 1117, cores: 16, chip: 'Apple M4 Max' }, // MacBook Pro 16" M4 Max
+];
+
 // real = { width, height, gpuVendor ('intel'|'nvidia'|'amd'), cores, platform }
 // v2 (10/12, IPFighter « Fingerprint masking : Detected ») :
 //  - Mac : AUCUNE fausse carte graphique ni faux écran (les chaînes Windows/Direct3D sur un Mac se voyaient tout de suite) :
@@ -51,8 +75,23 @@ function generate(seed, real) {
   const platform = real.platform || process.platform;
   const maxCores = Math.max(4, real.cores || 8);
   if (platform === 'darwin') {
-    const cores = pick([8, 8, 10, 10, 12].filter((c) => c <= maxCores), rnd) || real.cores || 8;
-    return { v: 3, mac: true, screen: null, gpu: null, cores, memory: 8, noise: 1 + Math.floor(rnd() * 0x7ffffffe) };
+    // v4 (18/12) : chaque profil est un « Mac virtuel » cohérent (écran + puce + cœurs)
+    // plutôt que le vrai Mac partagé par tous les profils. On plafonne au vrai nombre de cœurs
+    // du Mac physique (impossible de simuler 16 cœurs sur un M1 8 cœurs sans se faire griller).
+    const fits = MAC_MODELS.filter((m) => m.cores <= maxCores);
+    const m = pick(fits.length ? fits : MAC_MODELS, rnd);
+    return {
+      v: 4,
+      mac: true,
+      screen: { width: m.w, height: m.h, availHeight: m.h - 25 }, // barre de menu macOS ~25 px, Dock caché
+      gpu: {
+        vendor: 'Google Inc. (Apple)',
+        renderer: 'ANGLE (Apple, ANGLE Metal Renderer: ' + m.chip + ', Unspecified Version)',
+      },
+      cores: m.cores,
+      memory: 8,
+      noise: 1 + Math.floor(rnd() * 0x7ffffffe),
+    };
   }
   const fits = SCREENS.filter(([w, h]) => w >= real.width && h >= real.height);
   const [w, h] = fits.length ? pick(fits, rnd) : [real.width, real.height];
@@ -196,6 +235,38 @@ function injectionScript(fp, { rtcRelay = true } = {}) {
         const cp = thisArg instanceof HC ? noisyCopy(thisArg) : null;
         return Reflect.apply(t, cp || thisArg, args);
       }) });
+    }
+    // v4 (18/12) : perturbation measureText.width — différencie la signature de fontes entre profils.
+    // Variation déterministe par (profil, fonte, texte), ±0.04 px : invisible visuellement mais deux profils
+    // sur le même Mac ne retournent plus les mêmes largeurs pour les mêmes tests de fonte.
+    // Le getter patché vit sur TextMetrics.prototype.width (pas d'own-property sur l'instance retournée).
+    const TM = self.TextMetrics;
+    const dWidth = TM ? Object.getOwnPropertyDescriptor(TM.prototype, 'width') : null;
+    const CTX_PROTOS = [self.CanvasRenderingContext2D && self.CanvasRenderingContext2D.prototype,
+      self.OffscreenCanvasRenderingContext2D && self.OffscreenCanvasRenderingContext2D.prototype].filter(Boolean);
+    if (TM && dWidth && dWidth.get && CTX_PROTOS.length) {
+      const nWget = dWidth.get;
+      const widthMap = new WeakMap();
+      Object.defineProperty(TM.prototype, 'width', { ...dWidth, get: wrap(nWget, 'get width', (t, thisArg) => {
+        const v = widthMap.get(thisArg);
+        return v === undefined ? Reflect.apply(t, thisArg, []) : v;
+      }) });
+      for (const proto of CTX_PROTOS) {
+        const dMT = Object.getOwnPropertyDescriptor(proto, 'measureText');
+        if (!dMT) continue;
+        Object.defineProperty(proto, 'measureText', { ...dMT, value: wrap(dMT.value, 'measureText', (t, thisArg, args) => {
+          const r = Reflect.apply(t, thisArg, args);
+          try {
+            const key = String(thisArg.font || '') + '\x00' + String(args[0] || '');
+            let h = seed ^ 0x9E3779B1;
+            for (let i = 0; i < key.length; i++) h = Math.imul(h ^ key.charCodeAt(i), 2654435761);
+            h = (h ^ (h >>> 16)) >>> 0;
+            const delta = ((h & 0xFFFF) / 0xFFFF - 0.5) * 0.08; // ±0.04 px, propre à (profil, fonte, texte)
+            widthMap.set(r, Reflect.apply(nWget, r, []) + delta);
+          } catch (e) {}
+          return r;
+        }) });
+      }
     }
     // Audio : bruit infime et stable sur les échantillons rendus (empreinte « OfflineAudioContext »)
     const AB = self.AudioBuffer;
