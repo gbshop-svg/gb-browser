@@ -458,6 +458,7 @@ async function openProfile(id, { force = false, url = null, headless = false, no
 
   fs.mkdirSync(udir(p), { recursive: true });
   const extra = [];
+  const disableFeaturesProxy = []; // flags features liées au verrou anti-fuite IPv6 (ajoutés si proxy actif)
 
   // Proxy
   let relay = null;
@@ -472,10 +473,17 @@ async function openProfile(id, { force = false, url = null, headless = false, no
     }
     extra.push('--proxy-bypass-list=<-loopback>');
     extra.push('--force-webrtc-ip-handling-policy=disable_non_proxied_udp');
+    // 19/12 (Raphaël, fuite IPv6 Orange visible sur iphey.com même avec proxy) : verrous anti-contournement.
+    // QUIC (UDP) et DNS-over-HTTPS peuvent ouvrir des connexions directes IPv6 qui court-circuitent le proxy HTTP ;
+    // background networking (prefetch, update, metrics) aussi. On ferme ces portes quand un proxy est configuré.
+    extra.push('--disable-quic');
+    extra.push('--dns-prefetch-disable');
+    extra.push('--disable-background-networking');
+    disableFeaturesProxy.push('DnsOverHttps', 'DnsOverHttpsUpgrade', 'AsyncDns');
   }
 
   // Extensions
-  const disableFeatures = [];
+  const disableFeatures = [...disableFeaturesProxy];
   if (p.sourcing) noDotb = true; // profil Sourcing SHEIN : pas de DotB
   if (noDotb) noDotbSessions.add(id); else noDotbSessions.delete(id);
   if (headless) headlessIds.add(id); else headlessIds.delete(id);

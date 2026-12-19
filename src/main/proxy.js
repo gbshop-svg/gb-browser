@@ -39,7 +39,7 @@ function label(p) {
 // Ouvre un tunnel TCP vers host:port à travers un proxy SOCKS5 (avec ou sans identifiant)
 function socksConnect(up, host, port, timeout = 15000) {
   return new Promise((resolve, reject) => {
-    const sock = net.connect(up.port, up.host);
+    const sock = net.connect({ port: up.port, host: up.host, family: 4 }); // 19/12 : IPv4 obligatoire vers le proxy amont
     let stage = 0;
     let buf = Buffer.alloc(0);
     const fail = (msg) => { sock.destroy(); reject(new Error(msg)); };
@@ -95,7 +95,7 @@ function tunnel(up, host, port) {
   if (up.scheme === 'socks5') return socksConnect(up, host, port);
   return new Promise((resolve, reject) => {
     const authHeader = up.auth ? `Proxy-Authorization: Basic ${Buffer.from(`${up.user}:${up.pass}`).toString('base64')}\r\n` : '';
-    const sock = net.connect(up.port, up.host, () => {
+    const sock = net.connect({ port: up.port, host: up.host, family: 4 }, () => { // 19/12 : IPv4 obligatoire vers le proxy amont
       sock.write(`CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\n${authHeader}\r\n`);
     });
     let buf = Buffer.alloc(0);
@@ -171,7 +171,7 @@ function startHttpRelay(up) {
     server.on('connect', (req, client, head) => {
       sockets.add(client);
       client.on('close', () => sockets.delete(client));
-      const upstream = net.connect(up.port, up.host, () => {
+      const upstream = net.connect({ port: up.port, host: up.host, family: 4 }, () => { // 19/12 : IPv4 obligatoire vers le proxy amont
         upstream.write(`CONNECT ${req.url} HTTP/1.1\r\nHost: ${req.url}\r\nProxy-Authorization: ${authHeader}\r\n\r\n`);
       });
       sockets.add(upstream);
