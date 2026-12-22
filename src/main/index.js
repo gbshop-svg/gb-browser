@@ -2415,7 +2415,7 @@ async function importCookies(id, text) {
 
 // ── Relecture des cookies d'un profil source par le navigateur lui-même ──
 // (comme Scalency : les cookies sont déchiffrés par Brave, puis réinjectés dans le profil GB)
-async function readSourceCookies(userDataDir, profileDirectory) {
+async function _readSourceCookiesOnce(userDataDir, profileDirectory, basicMode) {
   const b = browsers.detect(store.settings.browserPath);
   if (!b) throw new Error('Brave introuvable');
   const token = crypto.randomBytes(12).toString('hex');
@@ -2442,7 +2442,7 @@ async function readSourceCookies(userDataDir, profileDirectory) {
       '--no-first-run', '--no-default-browser-check',
       `--load-extension=${extDir}`,
       '--disable-features=DisableLoadExtensionCommandLineSwitch',
-      '--password-store=basic', // 22/12 pm : indispensable, sinon Brave ne peut pas déchiffrer les cookies du profil (chiffrés avec la clé basic)
+      ...(basicMode ? ['--password-store=basic'] : []),
       'about:blank',
     ], { stdio: 'ignore' });
     let exited = false;
@@ -2466,6 +2466,22 @@ async function readSourceCookies(userDataDir, profileDirectory) {
     server.close();
     setTimeout(() => { try { fs.rmSync(extDir, { recursive: true, force: true }); } catch {} }, 3000);
   }
+}
+
+// Essaie de lire les cookies dans les deux modes (clé OS native puis basic) et prend le plus grand résultat non vide
+async function readSourceCookies(userDataDir, profileDirectory) {
+  // Premier essai : mode défaut (Keychain/DPAPI). Les profils créés sans --password-store=basic en ont besoin
+  let bestResult = [];
+  for (const basicMode of [false, true]) {
+    try {
+      const r = await _readSourceCookiesOnce(userDataDir, profileDirectory, basicMode);
+      if (Array.isArray(r) && r.length > bestResult.length) bestResult = r;
+      if (bestResult.length > 50) break; // assez pour un profil connecté
+    } catch (e) {
+      // continue avec l'autre mode
+    }
+  }
+  return bestResult;
 }
 
 // Relit les cookies de la source et les injecte dans le profil GB importé
