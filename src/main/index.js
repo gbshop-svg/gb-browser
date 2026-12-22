@@ -3225,6 +3225,7 @@ function setupIPC() {
   handle('handoff:acceptPending', (handoffId) => handoff.acceptPending(handoffId, newProfileObj));
   handle('handoff:listWaitingTargets', () => handoff.listWaitingTargets());
   handle('handoff:transferTo', (profileId, target) => handoff.transferTo(profileId, target));
+  handle('handoff:transferManyTo', (profileIds, target) => handoff.transferManyTo(profileIds, target));
   handle('handoff:confirmTransfer', (handoffId) => handoff.confirmTransfer(handoffId));
   handle('handoff:cancelTransfer', (handoffId) => handoff.cancelTransfer(handoffId));
 

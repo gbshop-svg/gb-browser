@@ -162,6 +162,7 @@ function unpackDir(root, blob) {
 // v2 réduit typiquement le ciphertext final de 50-70 % (SQLite, JSON, LevelDB sont très compressibles).
 
 const PACK_V2_MAGIC = Buffer.from('GBP2', 'ascii');
+const PACK_V3_MAGIC = Buffer.from('GBP3', 'ascii'); // bundle multi-profils
 
 const PROFILE_SYNC_FIELDS = [
   'name', 'notes', 'tags', 'dotbAccountId', 'dotbAccountLabel',
@@ -225,6 +226,60 @@ function unpackProfile(blob) {
   return { meta, extractDir: (toPath) => unpackDir(toPath, dirBlob) };
 }
 
+/** Prend N profils et retourne un bundle unique (V3). Appelle packProfile pour chacun puis concatène. */
+async function packProfiles(profiles) {
+  const perProfile = [];
+  for (const p of profiles) {
+    const meta = { version: 2, name: p.name, proxy: p.proxy || '', fields: {} };
+    for (const k of PROFILE_SYNC_FIELDS) if (p[k] !== undefined) meta.fields[k] = p[k];
+    if (cfg.readSourceCookies && fs.existsSync(p.dir)) {
+      try {
+        logInfo(`Handoff : relecture des cookies de ${p.name}…`);
+        const cookies = await cfg.readSourceCookies(p.dir, 'Default');
+        if (Array.isArray(cookies) && cookies.length) {
+          meta.cookies = cookies;
+          const vinted = cookies.filter((c) => /(^|\.)vinted\./.test(c.domain)).length;
+          const google = cookies.filter((c) => /(^|\.)google\./.test(c.domain)).length;
+          logInfo(`Handoff : ${cookies.length} cookies capturés pour ${p.name} (${google} Google, ${vinted} Vinted)`);
+        }
+      } catch (e) {
+        logWarn(`Handoff : lecture cookies de ${p.name} échouée (${e.message})`);
+      }
+    }
+    const metaBuf = Buffer.from(JSON.stringify(meta), 'utf8');
+    const metaLen = Buffer.alloc(4); metaLen.writeUInt32BE(metaBuf.length, 0);
+    const dirBuf = fs.existsSync(p.dir) ? packDir(p.dir) : Buffer.alloc(4);
+    const dirLen = Buffer.alloc(4); dirLen.writeUInt32BE(dirBuf.length, 0);
+    perProfile.push(Buffer.concat([metaLen, metaBuf, dirLen, dirBuf]));
+  }
+  const nbBuf = Buffer.alloc(4); nbBuf.writeUInt32BE(profiles.length, 0);
+  const uncompressed = Buffer.concat([nbBuf, ...perProfile]);
+  const gz = zlib.gzipSync(uncompressed, { level: 6 });
+  return Buffer.concat([PACK_V3_MAGIC, gz]);
+}
+
+/** Déballe un bundle V3 ou un V2 simple. Retourne toujours un array [{meta, extractDir}]. */
+function unpackProfiles(blob) {
+  if (blob.length >= 4 && blob.slice(0, 4).equals(PACK_V3_MAGIC)) {
+    const payload = zlib.gunzipSync(blob.slice(4));
+    const nb = payload.readUInt32BE(0);
+    let off = 4;
+    const out = [];
+    for (let i = 0; i < nb; i++) {
+      const metaLen = payload.readUInt32BE(off); off += 4;
+      const meta = JSON.parse(payload.slice(off, off + metaLen).toString('utf8'));
+      off += metaLen;
+      const dirLen = payload.readUInt32BE(off); off += 4;
+      const dirBlob = payload.slice(off, off + dirLen);
+      off += dirLen;
+      out.push({ meta, extractDir: (toPath) => unpackDir(toPath, dirBlob) });
+    }
+    return out;
+  }
+  // Fallback V2 : un seul profil
+  return [unpackProfile(blob)];
+}
+
 // ── API publique ─────────────────────────────────────────────────────────────────────
 
 /** La cible (par ex. Windows VPS) se met en attente : publie sa pubkey vers GB SHOP. */
@@ -253,6 +308,33 @@ async function listWaitingTargets() {
   const res = await cfg.request({ path: '/api/gb/profile-handoff/waiting' });
   if (!res.ok) return { ok: false, error: res.data?.error || res.error, targets: [] };
   return { ok: true, targets: res.data.targets };
+}
+
+/**
+ * La source empaquette N profils dans un seul bundle, le chiffre et le pousse vers la cible.
+ * Côté cible : 1 seule acceptation → N profils créés d'un coup.
+ */
+async function transferManyTo(profileIds, target) {
+  const st = getStore();
+  const profiles = profileIds.map((id) => st.profiles.find((x) => x.id === id)).filter(Boolean);
+  if (!profiles.length) return { ok: false, error: 'aucun profil trouvé' };
+
+  const { privateKey: srcPriv, publicKeyRaw: srcPubRaw } = generateKeyPair();
+  const tgtPubRaw = Buffer.from(target.targetPubkey, 'base64url');
+  const tgtPub = importPublicKey(tgtPubRaw);
+  const shared = computeSharedSecret(srcPriv, tgtPub);
+  const { aesKey, verifCode } = deriveKeys(shared);
+
+  logInfo(`Handoff : empaquetage multi (${profiles.length} profils)…`);
+  const plaintext = await packProfiles(profiles);
+  logInfo(`Handoff : empaquetage multi terminé (${(plaintext.length / 1024 / 1024).toFixed(1)} Mo compressés), chiffrement…`);
+  const ciphertext = encryptBlob(aesKey, plaintext);
+
+  activeTransfers.set(target.id, {
+    profileId: profiles[0].id, target, srcPubRaw, ciphertext, verifCode,
+    multi: true, count: profiles.length,
+  });
+  return { ok: true, handoffId: target.id, verifCode, size: ciphertext.length, count: profiles.length };
 }
 
 /**
@@ -391,43 +473,55 @@ async function acceptPending(handoffId, newProfileObj) {
     return { ok: false, error: 'déchiffrement échoué : ' + e.message };
   }
 
-  let unpackResult;
+  let bundle;
   try {
-    unpackResult = unpackProfile(plaintext);
+    bundle = unpackProfiles(plaintext);
   } catch (e) {
     return { ok: false, error: 'décompression/parse échoué : ' + e.message };
   }
-  const { meta: profileMeta, extractDir } = unpackResult;
 
   const st = getStore();
-  st.counter += 1;
-  const local = newProfileObj(st.counter, profileMeta.fields || {});
-  local.proxy = profileMeta.proxy || '';       // le proxy voyage dans le blob — Vinted doit voir la même IP
-  // Reconstruit le dossier Chromium
-  extractDir(local.dir);
-  st.profiles.push(local);
+  const created = [];
+  for (const item of bundle) {
+    const { meta: profileMeta, extractDir } = item;
+    st.counter += 1;
+    const local = newProfileObj(st.counter, profileMeta.fields || {});
+    local.proxy = profileMeta.proxy || '';
+    extractDir(local.dir);
+    st.profiles.push(local);
+    created.push({ local, cookies: profileMeta.cookies });
+  }
   cfg.save();
 
-  // Ré-injection des cookies portables via CDP → Chromium les re-chiffre avec la clé locale.
-  // On fait ça en arrière-plan pour ne pas bloquer la réponse ; l'UI du dock affiche le progrès.
-  if (Array.isArray(profileMeta.cookies) && profileMeta.cookies.length && cfg.importCookiesForProfile) {
-    const cookies = profileMeta.cookies;
-    const google = cookies.filter((c) => /(^|\.)google\./.test(c.domain)).length;
-    const vinted = cookies.filter((c) => /(^|\.)vinted\./.test(c.domain)).length;
-    logInfo(`Handoff : ré-injection de ${cookies.length} cookies (${google} Google, ${vinted} Vinted)…`);
-    cfg.importCookiesForProfile(local.id, cookies)
-      .then((r) => {
-        if (r && r.ok) logInfo(`Handoff : cookies réinjectés dans ${local.name} (session restaurée)`);
-        else logWarn(`Handoff : ré-injection cookies échouée — ${r?.error || 'erreur inconnue'}`);
-      })
-      .catch((e) => logWarn(`Handoff : ré-injection cookies : ${e.message}`));
+  // Ré-injection des cookies pour chaque profil importé
+  for (const { local, cookies } of created) {
+    if (Array.isArray(cookies) && cookies.length && cfg.importCookiesForProfile) {
+      const google = cookies.filter((c) => /(^|\.)google\./.test(c.domain)).length;
+      const vinted = cookies.filter((c) => /(^|\.)vinted\./.test(c.domain)).length;
+      logInfo(`Handoff : ré-injection de ${cookies.length} cookies pour ${local.name} (${google} Google, ${vinted} Vinted)…`);
+      cfg.importCookiesForProfile(local.id, cookies)
+        .then((r) => {
+          if (r && r.ok) logInfo(`Handoff : cookies réinjectés dans ${local.name} (session restaurée)`);
+          else logWarn(`Handoff : ré-injection cookies pour ${local.name} échouée — ${r?.error || 'erreur inconnue'}`);
+        })
+        .catch((e) => logWarn(`Handoff : ré-injection cookies : ${e.message}`));
+    }
   }
 
   // Marque consommé côté GB SHOP
   await cfg.request({ path: `/api/gb/profile-handoff/${handoffId}/consume`, method: 'POST' });
   waitingState = null;
-  logInfo(`Handoff : profil "${local.name}" reçu et prêt (session complète, proxy transféré)`);
-  return { ok: true, profile: local };
+  if (created.length === 1) {
+    logInfo(`Handoff : profil "${created[0].local.name}" reçu et prêt (session complète, proxy transféré)`);
+  } else {
+    logInfo(`Handoff : ${created.length} profils reçus et prêts — ${created.map((c) => c.local.name).join(', ')}`);
+  }
+  return {
+    ok: true,
+    profile: created[0].local,                              // rétrocompat (ancien renderer)
+    profiles: created.map((c) => c.local),                  // nouvelle API : tous les profils créés
+    count: created.length,
+  };
 }
 
 function state() {
@@ -441,5 +535,5 @@ function state() {
 module.exports = {
   configure, state,
   startWaiting, cancelWaiting, listPending, acceptPending,
-  listWaitingTargets, transferTo, confirmTransfer, cancelTransfer,
+  listWaitingTargets, transferTo, transferManyTo, confirmTransfer, cancelTransfer,
 };

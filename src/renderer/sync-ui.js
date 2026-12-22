@@ -225,11 +225,82 @@ function openAcceptHandoffModal(handoffId, code, sourceLabel) {
 
 function openPickProfileModal(handoffId, targetLabel, targetPubkey) {
   const profiles = S.data.profiles.filter((p) => !p.sourcing && !p.closedByVinted);
-  const rows = profiles.map((p) => `<div class="setrow" style="cursor:pointer" data-act="handoff-start-transfer" data-profile="${esc(p.id)}" data-handoff="${esc(handoffId)}" data-target-label="${esc(targetLabel)}" data-target-pubkey="${esc(targetPubkey)}">
-    <div class="st"><b>${esc(p.name)}</b><span>${p.proxy ? '<span class="pill green"><span class="pd"></span>proxy configuré</span>' : '<span class="pill" style="color:#f59e0b">sans proxy</span>'}</span></div>
-    <span style="color:#60a5fa">${ic('upload')}</span></div>`).join('');
-  const body = rows || '<p class="hint">Aucun profil disponible à transférer.</p>';
-  modal(`Transférer vers ${esc(targetLabel)}`, body, '', true);
+  if (!profiles.length) {
+    modal(`Transférer vers ${esc(targetLabel)}`, '<p class="hint">Aucun profil disponible à transférer.</p>', '', true);
+    return;
+  }
+  const rows = profiles.map((p) => `<label class="setrow" style="cursor:pointer">
+    <input type="checkbox" class="gb-handoff-pick" data-profile="${esc(p.id)}" style="margin-right:12px;transform:scale(1.2);accent-color:#60a5fa">
+    <div class="st" style="flex:1"><b>${esc(p.name)}</b><span>${p.proxy ? '<span class="pill green"><span class="pd"></span>proxy configuré</span>' : '<span class="pill" style="color:#f59e0b">sans proxy</span>'}</span></div>
+  </label>`).join('');
+  const body = `
+    <div style="display:flex;gap:8px;margin-bottom:12px">
+      <button class="btn ghost" data-act="handoff-pick-all" data-handoff="${esc(handoffId)}" data-target-label="${esc(targetLabel)}" data-target-pubkey="${esc(targetPubkey)}">Tout sélectionner</button>
+      <button class="btn ghost" data-act="handoff-pick-none" data-handoff="${esc(handoffId)}" data-target-label="${esc(targetLabel)}" data-target-pubkey="${esc(targetPubkey)}">Aucun</button>
+      <span style="flex:1"></span>
+      <span id="gb-handoff-count" class="hint" style="align-self:center">0 sélectionné(s)</span>
+    </div>
+    ${rows}`;
+  const footer = `<button class="btn ghost" data-close>Annuler</button>
+    <button class="btn primary" data-act="handoff-batch-start" data-handoff="${esc(handoffId)}" data-target-label="${esc(targetLabel)}" data-target-pubkey="${esc(targetPubkey)}">${ic('upload')}Envoyer les profils sélectionnés</button>`;
+  modal(`Transférer vers ${esc(targetLabel)}`, body, footer, false);
+  // Mettre à jour le compteur au clic sur une checkbox
+  setTimeout(() => {
+    document.querySelectorAll('.gb-handoff-pick').forEach((cb) => {
+      cb.addEventListener('change', () => {
+        const n = document.querySelectorAll('.gb-handoff-pick:checked').length;
+        const el = document.getElementById('gb-handoff-count');
+        if (el) el.textContent = `${n} sélectionné(s)`;
+      });
+    });
+  }, 0);
+}
+
+function getPickedProfileIds() {
+  return Array.from(document.querySelectorAll('.gb-handoff-pick:checked')).map((cb) => cb.dataset.profile);
+}
+
+async function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
+// Envoie N profils dans UN SEUL bundle chiffré (le récepteur accepte 1 fois, crée N profils d'un coup)
+async function batchTransferProfiles(profileIds, targetLabel, targetPubkey, handoffId) {
+  const total = profileIds.length;
+  const names = profileIds.map((id) => S.data.profiles.find((x) => x.id === id)?.name || id);
+  const body = `<p>Envoi de <b>${total}</b> profil(s) vers <b>${esc(targetLabel)}</b> en un seul paquet.</p>
+    <p class="hint">${esc(targetLabel)} n'aura qu'<b>une seule</b> demande à accepter : les ${total} profils seront créés d'un coup.</p>
+    <div style="margin-top:12px">
+      <div style="height:8px;background:rgba(255,255,255,.1);border-radius:4px;overflow:hidden">
+        <div id="gb-batch-bar" style="height:100%;background:linear-gradient(90deg,#60a5fa,#8b5cf6);width:0%;transition:width .3s"></div>
+      </div>
+      <p class="hint" id="gb-batch-status" style="margin-top:8px">Préparation…</p>
+    </div>
+    <details style="margin-top:12px"><summary style="cursor:pointer;color:#60a5fa">Profils (${total})</summary>
+      <p class="hint" style="margin-top:8px">${names.map((n) => esc(n)).join(' · ')}</p>
+    </details>`;
+  modal(`Transfert multiple`, body, '<button class="btn ghost" data-close>Fermer</button>', false);
+  const setStatus = (msg, pct) => {
+    const s = document.getElementById('gb-batch-status');
+    const b = document.getElementById('gb-batch-bar');
+    if (s) s.textContent = msg;
+    if (b && pct != null) b.style.width = `${pct}%`;
+  };
+  setStatus(`Empaquetage de ${total} profil(s) + capture cookies…`, 10);
+  const res = await gb.invoke('handoff:transferManyTo', profileIds, { id: handoffId, targetPubkey });
+  if (!res || !res.ok) {
+    setStatus(`Empaquetage échoué : ${res?.error || 'erreur'}`, 100);
+    toast(`Empaquetage échoué : ${res?.error || 'erreur'}`, 'err');
+    return;
+  }
+  setStatus(`Envoi des chunks chiffrés (${(res.size / 1024 / 1024).toFixed(1)} Mo)…`, 50);
+  const cres = await gb.invoke('handoff:confirmTransfer', res.handoffId);
+  if (!cres || !cres.ok) {
+    setStatus(`Envoi échoué : ${cres?.error || 'erreur'}`, 100);
+    toast(`Envoi échoué : ${cres?.error || 'erreur'}`, 'err');
+    return;
+  }
+  setStatus(`Envoyé ✓ — ${total} profil(s) en attente d'acceptation sur ${esc(targetLabel)}`, 100);
+  toast(`${total} profil(s) envoyé(s) à ${targetLabel} — à accepter (1 fois)`, 'ok');
+  loadSync();
 }
 
 // ── Actions ─────────────────────────────────────────────────────────────────────
@@ -291,7 +362,9 @@ Object.assign(ACTIONS, {
     const res = await gb.invoke('handoff:acceptPending', id);
     closeModal();
     if (res && res.ok) {
-      toast(`Profil "${res.profile.name}" reçu avec session active — Google et Vinted déjà connectés`, 'ok');
+      const n = res.count || 1;
+      if (n > 1) toast(`${n} profils reçus avec sessions actives — Google et Vinted connectés`, 'ok');
+      else toast(`Profil "${res.profile.name}" reçu avec session active — Google et Vinted déjà connectés`, 'ok');
       await refresh(); loadSync(); goPage('profiles');
     } else {
       toast(`Transfert refusé : ${res?.error || 'erreur'}`, 'err');
@@ -299,6 +372,25 @@ Object.assign(ACTIONS, {
     }
   },
   'handoff-pick-profile': (el) => openPickProfileModal(el.dataset.handoff, el.dataset.targetLabel, el.dataset.targetPubkey),
+  'handoff-pick-all': () => {
+    document.querySelectorAll('.gb-handoff-pick').forEach((cb) => { cb.checked = true; });
+    const n = document.querySelectorAll('.gb-handoff-pick').length;
+    const el = document.getElementById('gb-handoff-count');
+    if (el) el.textContent = `${n} sélectionné(s)`;
+  },
+  'handoff-pick-none': () => {
+    document.querySelectorAll('.gb-handoff-pick').forEach((cb) => { cb.checked = false; });
+    const el = document.getElementById('gb-handoff-count');
+    if (el) el.textContent = `0 sélectionné(s)`;
+  },
+  'handoff-batch-start': async (el) => {
+    const ids = getPickedProfileIds();
+    if (!ids.length) { toast('Aucun profil sélectionné', 'err'); return; }
+    const targetLabel = el.dataset.targetLabel;
+    const targetPubkey = el.dataset.targetPubkey;
+    const handoffId = el.dataset.handoff;
+    await batchTransferProfiles(ids, targetLabel, targetPubkey, handoffId);
+  },
   'handoff-start-transfer': async (el) => {
     const profileId = el.dataset.profile;
     const handoffId = el.dataset.handoff;
