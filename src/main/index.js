@@ -2468,29 +2468,167 @@ async function _readSourceCookiesOnce(userDataDir, profileDirectory, basicMode) 
   }
 }
 
-// Essaie de lire les cookies dans les deux modes (clé OS native puis basic) et prend le plus grand résultat non vide
+// ── Lecteur direct Cookies SQLite + décryptage Keychain (Mac) ──
+// Approche fiable qui ne dépend pas de Brave headless : on lit directement la DB Cookies
+// et on déchiffre les encrypted_value avec la clé stockée dans le Keychain macOS.
+function _getKeychainSecret() {
+  return new Promise((resolve, reject) => {
+    if (process.platform !== 'darwin') return reject(new Error('platform ≠ darwin'));
+    const child = spawn('security', ['find-generic-password', '-s', 'Brave Safe Storage', '-w']);
+    let out = '', err = '';
+    child.stdout.on('data', (d) => { out += d; });
+    child.stderr.on('data', (d) => { err += d; });
+    child.on('close', (code) => {
+      if (code === 0 && out.trim()) resolve(out.trim());
+      else reject(new Error(`security: code=${code} ${err.trim()}`));
+    });
+    child.on('error', (e) => reject(e));
+  });
+}
+
+function _deriveAesKey(secret) {
+  // v10 Mac : saltysalt + 1003 iter + 16 bytes AES-128
+  return crypto.pbkdf2Sync(secret, 'saltysalt', 1003, 16, 'sha1');
+}
+
+function _decryptCookieValue(encBuf, aesKey) {
+  if (!Buffer.isBuffer(encBuf) || encBuf.length < 3) return null;
+  const prefix = encBuf.slice(0, 3).toString('ascii');
+  if (prefix !== 'v10' && prefix !== 'v11') return null;
+  const ciphertext = encBuf.slice(3);
+  const iv = Buffer.alloc(16, 0x20); // 16 espaces
+  try {
+    const decipher = crypto.createDecipheriv('aes-128-cbc', aesKey, iv);
+    let plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    // Chromium 118+ peut préfixer la value avec SHA-256 du host (32 bytes) → on l'enlève si c'est le cas
+    if (plain.length > 32) {
+      const first32 = plain.slice(0, 32);
+      const rest = plain.slice(32);
+      // Si les 32 premiers bytes contiennent du binaire (non ASCII imprimable) et le reste est du texte propre, on skip
+      let hasControl = false;
+      for (let i = 0; i < first32.length; i++) {
+        const b = first32[i];
+        if (b < 0x20 || b >= 0x7F) { hasControl = true; break; }
+      }
+      let restIsText = true;
+      for (let i = 0; i < Math.min(rest.length, 200); i++) {
+        if (rest[i] === 0) { restIsText = false; break; }
+      }
+      if (hasControl && restIsText && rest.length > 0) {
+        plain = rest;
+      }
+    }
+    return plain.toString('utf8');
+  } catch (e) {
+    return null;
+  }
+}
+
+async function _readCookiesDirect(userDataDir, profileDirectory) {
+  if (process.platform !== 'darwin') throw new Error('readCookiesDirect : darwin uniquement');
+  let cookiesPath = path.join(userDataDir, profileDirectory, 'Cookies');
+  if (!fs.existsSync(cookiesPath)) {
+    // Nouveaux Chromium : Network/Cookies
+    cookiesPath = path.join(userDataDir, profileDirectory, 'Network', 'Cookies');
+    if (!fs.existsSync(cookiesPath)) throw new Error(`Cookies introuvable pour ${profileDirectory}`);
+  }
+  const secret = await _getKeychainSecret();
+  const aesKey = _deriveAesKey(secret);
+
+  // Copie la DB pour éviter les locks (Brave ouvert peut tenir le fichier)
+  const tempDb = path.join(app.getPath('temp'), `gb-cookies-${crypto.randomBytes(8).toString('hex')}.db`);
+  fs.copyFileSync(cookiesPath, tempDb);
+  try {
+    const rows = await new Promise((resolve, reject) => {
+      const q = "SELECT host_key||char(9)||name||char(9)||path||char(9)||quote(encrypted_value)||char(9)||value||char(9)||expires_utc||char(9)||is_secure||char(9)||is_httponly||char(9)||samesite FROM cookies;";
+      const child = spawn('sqlite3', [tempDb, q]);
+      let out = '', err = '';
+      child.stdout.on('data', (d) => { out += d; });
+      child.stderr.on('data', (d) => { err += d; });
+      child.on('close', (code) => {
+        if (code !== 0) return reject(new Error(`sqlite3: code=${code} ${err.trim()}`));
+        resolve(out.split('\n').filter((l) => l.trim().length > 0));
+      });
+      child.on('error', (e) => reject(e));
+    });
+
+    const cookies = [];
+    for (const line of rows) {
+      const parts = line.split('\t');
+      if (parts.length < 9) continue;
+      const [host, name, p, encQuoted, value, expires, secure, httponly, samesite] = parts;
+      let v = value;
+      if (encQuoted && encQuoted.startsWith("X'") && encQuoted.endsWith("'") && encQuoted.length > 3) {
+        const hex = encQuoted.slice(2, -1);
+        if (hex.length > 0) {
+          const encBuf = Buffer.from(hex, 'hex');
+          const dec = _decryptCookieValue(encBuf, aesKey);
+          if (dec !== null) v = dec;
+        }
+      }
+      let expirationDate;
+      if (expires && expires !== '0') {
+        expirationDate = Number(expires) / 1e6 - 11644473600;
+      }
+      const ss = Number(samesite);
+      const sameSite = ss === 1 ? 'lax' : ss === 2 ? 'strict' : 'no_restriction';
+      cookies.push({
+        domain: host,
+        name,
+        path: p,
+        value: v,
+        expirationDate,
+        secure: secure === '1',
+        httpOnly: httponly === '1',
+        sameSite,
+      });
+    }
+    return cookies;
+  } finally {
+    try { fs.unlinkSync(tempDb); } catch {}
+  }
+}
+
 async function readSourceCookies(userDataDir, profileDirectory) {
-  // Essaie les 2 modes de chiffrement (Keychain/DPAPI par défaut, puis basic) et fusionne les cookies.
-  // Un profil peut avoir un mix de cookies anciens (Keychain) et récents (basic) dans la même DB.
-  const seen = new Map(); // clé unique : domain|path|name → cookie
+  const seen = new Map();
   const diag = [];
-  for (const basicMode of [false, true]) {
+
+  // 1) Lecture directe SQLite + decrypt Keychain (le plus fiable sur Mac, inclut les cookies de session)
+  if (process.platform === 'darwin') {
     try {
-      const r = await _readSourceCookiesOnce(userDataDir, profileDirectory, basicMode);
+      const r = await _readCookiesDirect(userDataDir, profileDirectory);
       if (Array.isArray(r)) {
         for (const c of r) {
           const key = `${c.domain}|${c.path}|${c.name}`;
-          // Garde la version la plus récente si doublon (expirationDate plus tardive, ou juste la 2e lu)
-          if (!seen.has(key) || (c.value && c.value.length > (seen.get(key).value || '').length)) {
-            seen.set(key, c);
-          }
+          seen.set(key, c);
         }
-        diag.push(`${basicMode ? 'basic' : 'keychain'}:${r.length}`);
+        diag.push(`direct:${r.length}`);
       }
     } catch (e) {
-      diag.push(`${basicMode ? 'basic' : 'keychain'}:erreur`);
+      diag.push(`direct:erreur(${String(e.message || e).slice(0, 40)})`);
     }
   }
+
+  // 2) Fallback : Brave headless 2 modes si le direct n'a rien donné
+  if (seen.size === 0) {
+    for (const basicMode of [false, true]) {
+      try {
+        const r = await _readSourceCookiesOnce(userDataDir, profileDirectory, basicMode);
+        if (Array.isArray(r)) {
+          for (const c of r) {
+            const key = `${c.domain}|${c.path}|${c.name}`;
+            if (!seen.has(key) || (c.value && c.value.length > (seen.get(key).value || '').length)) {
+              seen.set(key, c);
+            }
+          }
+          diag.push(`${basicMode ? 'basic' : 'keychain'}:${r.length}`);
+        }
+      } catch (e) {
+        diag.push(`${basicMode ? 'basic' : 'keychain'}:erreur`);
+      }
+    }
+  }
+
   const merged = Array.from(seen.values());
   log(`Handoff debug : readSourceCookies modes [${diag.join(', ')}] → ${merged.length} cookies uniques`, 'info');
   return merged;
