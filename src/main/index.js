@@ -2335,27 +2335,48 @@ function normalizeCookies(input) {
   if (typeof data === 'string') data = JSON.parse(data.replace(/^﻿/, ''));
   if (!Array.isArray(data)) data = data.cookies || data.data || [];
   const sameSite = { no_restriction: 'None', none: 'None', lax: 'Lax', strict: 'Strict' };
-  return data.filter((c) => c && c.name && c.domain).filter((c) => !/^chrome-extension:/.test(c.domain)).map((c) => {
-    const out = {
-      name: String(c.name),
-      value: String(c.value ?? ''),
-      domain: c.domain,
-      path: c.path || '/',
-      secure: !!c.secure,
-      httpOnly: !!c.httpOnly,
-    };
-    if (c.hostOnly) {
-      out.url = `${c.secure ? 'https' : 'http'}://${String(c.domain).replace(/^\./, '')}${out.path}`;
-      delete out.domain;
-    }
-    if (c.partitionKey && c.partitionKey.topLevelSite) out.partitionKey = c.partitionKey;
-    const ss = sameSite[String(c.sameSite || '').toLowerCase()];
-    if (ss) out.sameSite = ss;
-    if (ss === 'None') out.secure = true;
-    const exp = c.expirationDate ?? c.expires ?? c.expiry;
-    if (exp && exp > 0 && !c.session) out.expires = Number(exp) > 1e12 ? Number(exp) / 1000 : Number(exp);
-    return out;
-  });
+  // Nettoyer un string : enlever \0, \r, \n qui font échouer CDP
+  const clean = (s) => String(s ?? '').replace(/[\x00\r\n]/g, '');
+  const cleanName = (s) => clean(s).replace(/[\s;=]/g, '');
+  return data
+    .filter((c) => c && c.name && c.domain)
+    .filter((c) => !/^chrome-extension:/.test(c.domain))
+    .filter((c) => !/^\s*$/.test(String(c.name)))
+    .map((c) => {
+      const name = cleanName(c.name);
+      const value = clean(c.value);
+      let domain = String(c.domain || '').trim();
+      // Domaine localhost ou IP sans point ne peut pas avoir un leading dot
+      if (domain && !domain.includes('.') && domain.startsWith('.')) domain = domain.slice(1);
+      const out = {
+        name,
+        value,
+        domain,
+        path: c.path || '/',
+        secure: !!c.secure,
+        httpOnly: !!c.httpOnly,
+      };
+      if (c.hostOnly) {
+        out.url = `${c.secure ? 'https' : 'http'}://${domain.replace(/^\./, '')}${out.path}`;
+        delete out.domain;
+      }
+      if (c.partitionKey && c.partitionKey.topLevelSite) out.partitionKey = c.partitionKey;
+      const ss = sameSite[String(c.sameSite || '').toLowerCase()];
+      if (ss) out.sameSite = ss;
+      // SameSite=None exige Secure=true
+      if (ss === 'None') out.secure = true;
+      const exp = c.expirationDate ?? c.expires ?? c.expiry;
+      if (exp && exp > 0 && !c.session) {
+        let e = Number(exp) > 1e12 ? Number(exp) / 1000 : Number(exp);
+        // Clamp pour éviter overflow (CDP refuse > 2^53 ms) et dates trop lointaines
+        const nowSec = Date.now() / 1000;
+        const maxExp = nowSec + 10 * 365 * 24 * 3600; // +10 ans max
+        if (e > maxExp) e = maxExp;
+        if (e > nowSec + 60) out.expires = Math.floor(e); // seulement si futur
+      }
+      return out;
+    })
+    .filter((c) => c.name && (c.domain || c.url)); // dernier filet : nom + target
 }
 
 // Attend la fin réelle du navigateur headless (sinon la prochaine ouverture se greffe dessus et se ferme)
@@ -2394,14 +2415,28 @@ async function importCookies(id, text) {
       if (!(await waitAlive(portOf(p)))) throw new Error('le profil ne répond pas');
     }
     c = await CDP.forPort(portOf(p));
-    await c.send('Storage.setCookies', { cookies });
+    // Essaie en lot d'abord ; si ça fail, passe en 1-par-1 pour isoler les invalides
+    let imported = 0, rejected = 0;
+    try {
+      await c.send('Storage.setCookies', { cookies });
+      imported = cookies.length;
+    } catch (e) {
+      // Batch refusé : on envoie un par un et on skippe les invalides
+      for (const ck of cookies) {
+        try {
+          await c.send('Storage.setCookies', { cookies: [ck] });
+          imported++;
+        } catch (_) { rejected++; }
+      }
+    }
     if (!wasOpen) {
       await c.send('Browser.close').catch(() => {});
       c.close(); c = null;
       await waitHeadlessExit(id);
     }
-    log(`${pcode(p)} : ${cookies.length} cookies importés`, 'success');
-    return { ok: true, count: cookies.length };
+    const extra = rejected ? ` (${rejected} rejetés)` : '';
+    log(`${pcode(p)} : ${imported} cookies importés${extra}`, 'success');
+    return { ok: true, count: imported };
   } catch (e) {
     log(`${pcode(p)} : import des connexions échoué — ${e.message}`, 'error');
     if (!wasOpen) await closeProfile(id, { quiet: true });
