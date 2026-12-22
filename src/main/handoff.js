@@ -1,0 +1,336 @@
+// Transfert de profil complet (canal B) : GB Browser ↔ GB Browser via GB SHOP relais chiffré (22/12).
+//
+// Crypto :
+//   • X25519 ECDH pour l'échange de clés (clés privées ne quittent jamais l'appareil)
+//   • HKDF-SHA256 pour dériver la clé AES-256 depuis le secret partagé
+//   • AES-256-GCM pour chiffrer le blob (authentifié : toute modification détectée au déchiffrement)
+//   • Code de vérification : 4 chiffres dérivés du secret partagé, affichés sur les deux appareils
+//
+// GB SHOP voit : pubkeys publiques + ciphertext opaque + verif_code. Jamais les clés privées,
+// jamais le dossier Chromium en clair, jamais les cookies/sessions/proxy.
+
+const https = require('https');
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+// ── Configuration (injecté par index.js) ─────────────────────────────────────────────
+let cfg = null;
+let waitingState = null;           // { handoffId, privateKey, publicKey, expiresAt } quand on attend un transfert
+let activeTransfers = new Map();    // handoffId → { profileId, privateKey, sharedSecret } quand on envoie
+
+function configure({ store, save, log, request }) {
+  cfg = { store, save, log, request };
+}
+function getStore() { return cfg.store; }
+function logInfo(m) { cfg.log(m, 'info'); }
+function logWarn(m) { cfg.log(m, 'warn'); }
+function logError(m) { cfg.log(m, 'error'); }
+
+// ── Primitives crypto ────────────────────────────────────────────────────────────────
+
+/** Génère une paire de clés X25519. */
+function generateKeyPair() {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('x25519');
+  return {
+    privateKey,
+    publicKey,
+    publicKeyB64: publicKey.export({ type: 'spki', format: 'der' }).slice(-32).toString('base64url'),
+    publicKeyRaw: publicKey.export({ type: 'spki', format: 'der' }).slice(-32),
+  };
+}
+
+/** Importe une clé publique X25519 depuis 32 octets bruts. */
+function importPublicKey(rawBytes) {
+  // X25519 SPKI prefix (12 octets) + 32 octets de pubkey
+  const spkiPrefix = Buffer.from('302a300506032b656e032100', 'hex');
+  const spki = Buffer.concat([spkiPrefix, rawBytes]);
+  return crypto.createPublicKey({ key: spki, format: 'der', type: 'spki' });
+}
+
+/** Calcule le secret ECDH partagé (32 octets). */
+function computeSharedSecret(privateKey, otherPublicKey) {
+  return crypto.diffieHellman({ privateKey, publicKey: otherPublicKey });
+}
+
+/** Dérive la clé AES-256 et le code de vérification du secret partagé via HKDF-SHA256. */
+function deriveKeys(sharedSecret) {
+  // HKDF : expand sur 36 octets = 32 pour AES-256 + 4 pour verif_code
+  const info = Buffer.from('gb-handoff-v1');
+  const salt = Buffer.alloc(32, 0);
+  const derived = Buffer.from(crypto.hkdfSync('sha256', sharedSecret, salt, info, 36));
+  const aesKey = derived.slice(0, 32);
+  // 4 octets en chiffres : lire comme uint32 BE, modulo 10000, zero-pad
+  const codeNum = derived.readUInt32BE(32) % 10000;
+  const verifCode = String(codeNum).padStart(4, '0');
+  return { aesKey, verifCode };
+}
+
+/** Chiffre un blob avec AES-256-GCM. Retourne nonce||ciphertext||authTag (buffer). */
+function encryptBlob(aesKey, plaintext) {
+  const nonce = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', aesKey, nonce);
+  const ct1 = cipher.update(plaintext);
+  const ct2 = cipher.final();
+  const tag = cipher.getAuthTag();
+  return Buffer.concat([nonce, ct1, ct2, tag]);
+}
+
+/** Déchiffre un blob AES-256-GCM. Throw si l'authentification échoue (tamper détecté). */
+function decryptBlob(aesKey, packed) {
+  if (packed.length < 12 + 16) throw new Error('ciphertext trop court');
+  const nonce = packed.slice(0, 12);
+  const tag = packed.slice(packed.length - 16);
+  const ct = packed.slice(12, packed.length - 16);
+  const decipher = crypto.createDecipheriv('aes-256-gcm', aesKey, nonce);
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(ct), decipher.final()]);
+}
+
+// ── Packaging du dossier Chromium ────────────────────────────────────────────────────
+// On empaquette en TAR (format propriétaire minimal, pas de dépendance externe). Chaque entrée :
+//   [4 octets pathLen BE][path UTF-8][8 octets fileSize BE][file bytes]
+// Terminé par une entrée pathLen=0. Simple, auto-descriptif, streamable.
+
+const SKIP_DIRS = new Set([
+  'Cache', 'Code Cache', 'GPUCache', 'Service Worker',
+  'ShaderCache', 'GrShaderCache', 'blob_storage',
+  'Session Storage', 'IndexedDB',  // trop gros, régénéré au besoin
+]);
+
+function* walkDir(root) {
+  const stack = [''];
+  while (stack.length) {
+    const rel = stack.pop();
+    const abs = path.join(root, rel);
+    let entries;
+    try { entries = fs.readdirSync(abs, { withFileTypes: true }); } catch { continue; }
+    for (const ent of entries) {
+      const relChild = rel ? rel + '/' + ent.name : ent.name;
+      if (ent.isDirectory()) {
+        if (SKIP_DIRS.has(ent.name)) continue;
+        stack.push(relChild);
+      } else if (ent.isFile()) {
+        yield relChild;
+      }
+    }
+  }
+}
+
+function packDir(root) {
+  const parts = [];
+  for (const rel of walkDir(root)) {
+    try {
+      const data = fs.readFileSync(path.join(root, rel));
+      const pathBuf = Buffer.from(rel, 'utf8');
+      const pathLen = Buffer.alloc(4); pathLen.writeUInt32BE(pathBuf.length, 0);
+      const fileLen = Buffer.alloc(8); fileLen.writeBigUInt64BE(BigInt(data.length), 0);
+      parts.push(pathLen, pathBuf, fileLen, data);
+    } catch { /* fichier verrouillé ou disparu entre readdir et readFile : on passe */ }
+  }
+  const terminator = Buffer.alloc(4); // pathLen=0
+  parts.push(terminator);
+  return Buffer.concat(parts);
+}
+
+function unpackDir(root, blob) {
+  fs.mkdirSync(root, { recursive: true });
+  let off = 0;
+  while (off < blob.length - 4) {
+    const pathLen = blob.readUInt32BE(off); off += 4;
+    if (pathLen === 0) break;
+    const relPath = blob.slice(off, off + pathLen).toString('utf8'); off += pathLen;
+    const fileLen = Number(blob.readBigUInt64BE(off)); off += 8;
+    const data = blob.slice(off, off + fileLen); off += fileLen;
+    const abs = path.join(root, relPath);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, data);
+  }
+}
+
+// ── Packaging complet du profil (dir + proxy + metadata) ─────────────────────────────
+
+const PROFILE_SYNC_FIELDS = [
+  'name', 'notes', 'tags', 'dotbAccountId', 'dotbAccountLabel',
+  'status', 'startUrl', 'keepAlive', 'dotbAuto', 'autoWarm',
+];
+
+/** Prend un profil local et retourne le plaintext à chiffrer : metadata + dir compressé. */
+function packProfile(p) {
+  const meta = { version: 1, proxy: p.proxy || '', fields: {} };
+  for (const k of PROFILE_SYNC_FIELDS) if (p[k] !== undefined) meta.fields[k] = p[k];
+  const metaBuf = Buffer.from(JSON.stringify(meta), 'utf8');
+  const metaLen = Buffer.alloc(4); metaLen.writeUInt32BE(metaBuf.length, 0);
+  const dirBuf = fs.existsSync(p.dir) ? packDir(p.dir) : Buffer.alloc(4);
+  return Buffer.concat([metaLen, metaBuf, dirBuf]);
+}
+
+/** Inverse de packProfile. Retourne { meta, extractDir(toPath) }. */
+function unpackProfile(blob) {
+  const metaLen = blob.readUInt32BE(0);
+  const meta = JSON.parse(blob.slice(4, 4 + metaLen).toString('utf8'));
+  const dirBlob = blob.slice(4 + metaLen);
+  return { meta, extractDir: (toPath) => unpackDir(toPath, dirBlob) };
+}
+
+// ── API publique ─────────────────────────────────────────────────────────────────────
+
+/** La cible (par ex. Windows VPS) se met en attente : publie sa pubkey vers GB SHOP. */
+async function startWaiting() {
+  if (waitingState) return { ok: false, error: 'déjà en attente — annulez d\'abord' };
+  const { privateKey, publicKeyRaw } = generateKeyPair();
+  const res = await cfg.request({
+    path: '/api/gb/profile-handoff/wait', method: 'POST',
+    body: { targetPubkey: publicKeyRaw.toString('base64url') },
+  });
+  if (!res.ok) return { ok: false, error: res.data?.error || res.error };
+  waitingState = { handoffId: res.data.handoffId, privateKey, publicKeyRaw, expiresAt: res.data.expiresAt };
+  logInfo(`Handoff : en attente d'un transfert entrant (${res.data.handoffId.slice(0, 8)}…)`);
+  return { ok: true, handoffId: res.data.handoffId, expiresAt: res.data.expiresAt };
+}
+
+async function cancelWaiting() {
+  if (!waitingState) return { ok: true };
+  await cfg.request({ path: `/api/gb/profile-handoff/${waitingState.handoffId}`, method: 'DELETE' });
+  waitingState = null;
+  return { ok: true };
+}
+
+/** La source liste les cibles actuellement en attente dans l'organisation. */
+async function listWaitingTargets() {
+  const res = await cfg.request({ path: '/api/gb/profile-handoff/waiting' });
+  if (!res.ok) return { ok: false, error: res.data?.error || res.error, targets: [] };
+  return { ok: true, targets: res.data.targets };
+}
+
+/**
+ * La source empaquette un profil, le chiffre, et le pousse vers une cible donnée.
+ * Retourne le verif_code à afficher — l'utilisateur vérifie qu'il correspond à celui affiché sur la cible.
+ */
+async function transferTo(profileId, target) {
+  const st = getStore();
+  const p = st.profiles.find((x) => x.id === profileId);
+  if (!p) return { ok: false, error: 'profil introuvable' };
+
+  // Clé éphémère source
+  const { privateKey: srcPriv, publicKeyRaw: srcPubRaw } = generateKeyPair();
+  // Clé publique de la cible depuis l'API
+  const tgtPubRaw = Buffer.from(target.targetPubkey, 'base64url');
+  const tgtPub = importPublicKey(tgtPubRaw);
+  const shared = computeSharedSecret(srcPriv, tgtPub);
+  const { aesKey, verifCode } = deriveKeys(shared);
+
+  logInfo(`Handoff : empaquetage de ${p.name}…`);
+  const plaintext = packProfile(p);
+  logInfo(`Handoff : empaquetage terminé (${(plaintext.length / 1024 / 1024).toFixed(1)} Mo), chiffrement…`);
+  const ciphertext = encryptBlob(aesKey, plaintext);
+
+  // La vérification se fait ici : on garde le handoff en "staging" côté client,
+  // on affiche le verifCode, et on n'appelle l'API loadCiphertext qu'après confirmation de l'utilisateur.
+  activeTransfers.set(target.id, {
+    profileId, target, srcPubRaw, ciphertext, verifCode,
+  });
+  return { ok: true, handoffId: target.id, verifCode, size: ciphertext.length };
+}
+
+/** Confirme et envoie réellement le ciphertext à GB SHOP. */
+async function confirmTransfer(handoffId) {
+  const stg = activeTransfers.get(handoffId);
+  if (!stg) return { ok: false, error: 'transfert introuvable (déjà confirmé ou annulé ?)' };
+  activeTransfers.delete(handoffId);
+
+  const res = await cfg.request({
+    path: '/api/gb/profile-handoff', method: 'POST',
+    body: {
+      handoffId,
+      sourcePubkey: stg.srcPubRaw.toString('base64url'),
+      ciphertext: stg.ciphertext.toString('base64url'),
+      verifCode: stg.verifCode,
+    },
+  });
+  if (!res.ok) return { ok: false, error: res.data?.error || res.error };
+  logInfo(`Handoff : transfert envoyé (${handoffId.slice(0, 8)}…), ${(stg.ciphertext.length / 1024 / 1024).toFixed(1)} Mo chiffrés`);
+  return { ok: true };
+}
+
+async function cancelTransfer(handoffId) {
+  activeTransfers.delete(handoffId);
+  return { ok: true };
+}
+
+/** La cible interroge "y a-t-il un transfert prêt pour moi ?" */
+async function listPending() {
+  const res = await cfg.request({ path: '/api/gb/profile-handoff/pending' });
+  if (!res.ok) return { ok: false, error: res.data?.error || res.error, handoffs: [] };
+  // On ne récupère que les méta — l'utilisateur confirme le verif_code avant qu'on télécharge le ciphertext.
+  return { ok: true, handoffs: res.data.handoffs };
+}
+
+/**
+ * La cible accepte un transfert : télécharge, déchiffre, reconstruit le dir, crée un profil local.
+ * L'utilisateur doit avoir vérifié visuellement que le verif_code affiché par la source correspond
+ * à celui affiché ici AVANT d'appeler cette fonction.
+ */
+async function acceptPending(handoffId, newProfileObj) {
+  if (!waitingState || waitingState.handoffId !== handoffId) {
+    return { ok: false, error: 'pas en attente pour ce handoff' };
+  }
+
+  // Récupère les métadonnées + ciphertext
+  const meta = await cfg.request({ path: '/api/gb/profile-handoff/pending' });
+  if (!meta.ok) return { ok: false, error: meta.data?.error || meta.error };
+  const hoff = (meta.data.handoffs || []).find((h) => h.id === handoffId);
+  if (!hoff) return { ok: false, error: 'handoff disparu' };
+
+  const dl = await cfg.request({ path: `/api/gb/profile-handoff/${handoffId}`, method: 'GET' });
+  if (!dl.ok) return { ok: false, error: dl.data?.error || dl.error };
+
+  // Dérive la même clé AES via ECDH (notre privée + source pubkey)
+  const srcPub = importPublicKey(Buffer.from(hoff.sourcePubkey, 'base64url'));
+  const shared = computeSharedSecret(waitingState.privateKey, srcPub);
+  const { aesKey, verifCode } = deriveKeys(shared);
+
+  // Vérif : le verifCode qu'on vient de calculer doit correspondre à celui annoncé par le serveur.
+  // Si pas, MITM potentiel — on refuse.
+  if (verifCode !== hoff.verifCode) {
+    return { ok: false, error: 'code de vérification incohérent — transfert annulé pour sécurité' };
+  }
+
+  let plaintext;
+  try {
+    plaintext = decryptBlob(aesKey, Buffer.from(dl.data.ciphertext, 'base64url'));
+  } catch (e) {
+    return { ok: false, error: 'déchiffrement échoué : ' + e.message };
+  }
+
+  const { meta: profileMeta, extractDir } = unpackProfile(plaintext);
+  const st = getStore();
+  st.counter += 1;
+  const local = newProfileObj(st.counter, profileMeta.fields || {});
+  local.proxy = profileMeta.proxy || '';       // le proxy voyage dans le blob — Vinted doit voir la même IP
+  // Reconstruit le dossier Chromium
+  extractDir(local.dir);
+  st.profiles.push(local);
+  cfg.save();
+
+  // Marque consommé côté GB SHOP
+  await cfg.request({ path: `/api/gb/profile-handoff/${handoffId}/consume`, method: 'POST' });
+  waitingState = null;
+  logInfo(`Handoff : profil "${local.name}" reçu et prêt (session complète, proxy transféré)`);
+  return { ok: true, profile: local };
+}
+
+function state() {
+  return {
+    waiting: !!waitingState,
+    waitingExpiresAt: waitingState?.expiresAt || null,
+    pendingTransfersCount: activeTransfers.size,
+  };
+}
+
+module.exports = {
+  configure, state,
+  startWaiting, cancelWaiting, listPending, acceptPending,
+  listWaitingTargets, transferTo, confirmTransfer, cancelTransfer,
+};

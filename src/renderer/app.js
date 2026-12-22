@@ -209,6 +209,7 @@ function render() {
     profiles: pageProfiles, proxies: pageProxies, dotb: pageDotb,
     extensions: pageExtensions, journal: pageJournal, settings: pageSettings,
     health: pageHealth, accounts: pageAccounts,
+    sync: window.pageSync || pageProfiles, // 22/12 : page Synchronisation (sync-ui.js)
   }[S.page] || pageProfiles)();
 
   $$('.table-scroll, .page-body', main).forEach((el, i) => { if (scrollers[i]) el.scrollTop = scrollers[i]; });

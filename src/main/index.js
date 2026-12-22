@@ -9,6 +9,8 @@ const { spawn } = require('child_process');
 const browsers = require('./browsers');
 const proxy = require('./proxy');
 const exts = require('./extensions');
+const sync = require('./sync');
+const handoff = require('./handoff');
 const { CDP } = require('./cdp');
 const warm = require('./warm');
 const FP = require('./fingerprint');
@@ -34,6 +36,7 @@ const DATA_DIR = path.join(app.getPath('userData'), 'GBBrowser');
 const DEFAULT_PROFILES_DIR = path.join(DATA_DIR, 'profiles');
 const EXT_DIR = path.join(DATA_DIR, 'extensions');
 const STORE_FILE = path.join(DATA_DIR, 'store.json');
+const DEVICE_TOKEN_FILE = path.join(DATA_DIR, 'device-token.enc'); // 22/12 : jeton d'appareil chiffré via safeStorage (Keychain Mac / DPAPI Windows)
 const LOG_FILE = path.join(app.getPath('userData'), 'gb-debug.log');
 [DATA_DIR, DEFAULT_PROFILES_DIR, EXT_DIR].forEach((d) => fs.mkdirSync(d, { recursive: true }));
 
@@ -102,6 +105,7 @@ function newProfileObj(num, data = {}, dir) {
     dir: dir || path.join(store ? store.settings.profilesDir : DEFAULT_PROFILES_DIR, `P${String(num).padStart(3, '0')}-${id}`),
     createdAt: new Date().toISOString(),
     lastOpened: null,
+    sync: null, // 22/12 : état de synchronisation ({ syncId, syncCode, rev, state, ... }) — null tant que non poussé
   };
 }
 
@@ -139,6 +143,10 @@ function save() {
   fs.renameSync(tmp, STORE_FILE);
 }
 save();
+
+// 22/12 : Configuration de la synchronisation GB Browser ↔ GB SHOP (canal A — métadonnées uniquement)
+sync.configure({ store, save, log: (m, lvl) => log(m, lvl), tokenFile: DEVICE_TOKEN_FILE });
+handoff.configure({ store, save, log: (m, lvl) => log(m, lvl), request: sync.request }); // 22/12 : transfert E2EE (canal B)
 
 const portOf = (p) => BASE_PORT + p.num;
 const findProfile = (id) => store.profiles.find((p) => p.id === id);
@@ -312,6 +320,7 @@ function buildArgs(p, extra = [], { disableFeatures = [], locale } = {}) {
     `--remote-debugging-port=${portOf(p)}`,
     '--no-first-run',
     '--no-default-browser-check',
+    '--password-store=basic', // 22/12 : rend le dossier Chromium portable entre appareils (handoff) sans encryption liée au Keychain/DPAPI
     // Le warm tourne dans une fenêtre en arrière-plan : elle doit continuer à s'afficher, défiler et cliquer
     '--disable-backgrounding-occluded-windows',
     '--disable-renderer-backgrounding',
@@ -2946,6 +2955,7 @@ function setupIPC() {
       log(`${pcode(p)} créé : ${p.name}`, 'success');
     }
     save(); broadcast();
+    for (const p of created) sync.schedulePush(p); // 22/12 : push vers GB SHOP (métadonnées uniquement)
     return created[0];
   });
   handle('profile:update', (id, data = {}) => {
@@ -2965,12 +2975,17 @@ function setupIPC() {
       p.proxyTest = null;
       if (openSet.has(id)) log(`${pcode(p)} : nouveau proxy appliqué à la prochaine ouverture`, 'warn');
     }
+    // 22/12 : push vers GB SHOP si un champ synchronisable a changé (proxy, sourcing, prudence ne sont jamais sync)
+    const syncChanged = sync.SYNC_FIELDS.some((k) => k in data);
     save(); broadcast();
+    if (syncChanged) sync.schedulePush(p);
     return p;
   });
   handle('profile:setStatus', (ids, status) => {
-    for (const id of ids) { const p = findProfile(id); if (p) p.status = status; }
+    const changed = [];
+    for (const id of ids) { const p = findProfile(id); if (p) { p.status = status; changed.push(p); } }
     save(); broadcast();
+    for (const p of changed) sync.schedulePush(p); // 22/12
     return true;
   });
   handle('profile:delete', async (ids) => {
@@ -2978,6 +2993,8 @@ function setupIPC() {
       const p = findProfile(id);
       if (!p) continue;
       if (await portAlive(portOf(p))) await closeProfile(id, { quiet: true });
+      // 22/12 : soft-delete côté GB SHOP si ce device est l'origine du profil
+      if (p.sync && p.sync.syncId) sync.softDelete(p.sync.syncId).catch(() => {});
       store.profiles = store.profiles.filter((x) => x.id !== id);
       try { fs.rmSync(p.dir, { recursive: true, force: true }); } catch {}
       openSet.delete(id);
@@ -2986,6 +3003,29 @@ function setupIPC() {
     save(); broadcast();
     return true;
   });
+  // ── Synchronisation GB Browser ↔ GB SHOP (22/12) ────────────────────────────────
+  handle('sync:state', () => sync.state());
+  handle('sync:pair', (opts) => sync.pair(opts || {}));
+  handle('sync:unpair', () => sync.unpair());
+  handle('sync:listAvailable', () => sync.listAvailable());
+  handle('sync:import', (syncId) => sync.importProfile(syncId, newProfileObj));
+  handle('sync:importMany', (syncIds) => sync.importMany(syncIds, newProfileObj));
+  handle('sync:pullUpdates', (since) => sync.pullUpdates(since));
+  handle('sync:listDevices', () => sync.listDevices());
+  handle('sync:revokeDevice', (tokenId) => sync.revokeDevice(tokenId));
+  handle('sync:resolveConflict', (profileId, pick) => sync.resolveConflict(profileId, pick, newProfileObj));
+
+  // ── Handoff E2EE (canal B, transfert complet avec session active) ───────────────
+  handle('handoff:state', () => handoff.state());
+  handle('handoff:startWaiting', () => handoff.startWaiting());
+  handle('handoff:cancelWaiting', () => handoff.cancelWaiting());
+  handle('handoff:listPending', () => handoff.listPending());
+  handle('handoff:acceptPending', (handoffId) => handoff.acceptPending(handoffId, newProfileObj));
+  handle('handoff:listWaitingTargets', () => handoff.listWaitingTargets());
+  handle('handoff:transferTo', (profileId, target) => handoff.transferTo(profileId, target));
+  handle('handoff:confirmTransfer', (handoffId) => handoff.confirmTransfer(handoffId));
+  handle('handoff:cancelTransfer', (handoffId) => handoff.cancelTransfer(handoffId));
+
   handle('profile:open', async (ids, opts = {}) => {
     const errors = [];
     for (const id of ids) {
