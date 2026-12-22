@@ -146,7 +146,7 @@ save();
 
 // 22/12 : Configuration de la synchronisation GB Browser ↔ GB SHOP (canal A — métadonnées uniquement)
 sync.configure({ store, save, log: (m, lvl) => log(m, lvl), tokenFile: DEVICE_TOKEN_FILE });
-handoff.configure({ store, save, log: (m, lvl) => log(m, lvl), request: sync.request }); // 22/12 : transfert E2EE (canal B)
+handoff.configure({ store, save, log: (m, lvl) => log(m, lvl), request: sync.request, readSourceCookies, importCookiesForProfile: (id, cookies) => importCookies(id, cookies) }); // 22/12 : transfert E2EE (canal B)
 
 const portOf = (p) => BASE_PORT + p.num;
 const findProfile = (id) => store.profiles.find((p) => p.id === id);

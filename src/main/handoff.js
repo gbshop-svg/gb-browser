@@ -25,8 +25,8 @@ let activeTransfers = new Map();    // handoffId → { profileId, privateKey, sh
 
 const CHUNK_SIZE = 5 * 1024 * 1024; // 5 MB — safe sous toutes les limites de reverse-proxy courantes
 
-function configure({ store, save, log, request }) {
-  cfg = { store, save, log, request };
+function configure({ store, save, log, request, readSourceCookies, importCookiesForProfile }) {
+  cfg = { store, save, log, request, readSourceCookies, importCookiesForProfile };
 }
 function getStore() { return cfg.store; }
 function logInfo(m) { cfg.log(m, 'info'); }
@@ -168,10 +168,31 @@ const PROFILE_SYNC_FIELDS = [
   'status', 'startUrl', 'keepAlive', 'dotbAuto', 'autoWarm',
 ];
 
-/** Prend un profil local et retourne le plaintext à chiffrer : magic + gzip(metadata + dir). */
-function packProfile(p) {
+/** Prend un profil local et retourne le plaintext à chiffrer : magic + gzip(metadata + dir).
+ *  v3 (22/12 pm) : les cookies du profil source sont déchiffrés via readSourceCookies (Brave headless
+ *  avec extension cookie-reader) et stockés en clair dans les métadonnées. À la réception,
+ *  la cible les ré-injecte via CDP Storage.setCookies → Chromium les re-chiffre avec sa clé locale
+ *  (DPAPI Windows / Keychain Linux). Résultat : la session Google / Vinted reste active après transfert. */
+async function packProfile(p) {
   const meta = { version: 2, proxy: p.proxy || '', fields: {} };
   for (const k of PROFILE_SYNC_FIELDS) if (p[k] !== undefined) meta.fields[k] = p[k];
+
+  // Déchiffre les cookies via Brave (si disponible) — permet au Windows de ré-injecter avec sa propre clé
+  if (cfg.readSourceCookies && fs.existsSync(p.dir)) {
+    try {
+      logInfo('Handoff : relecture des cookies déchiffrés via Brave headless…');
+      const cookies = await cfg.readSourceCookies(p.dir, 'Default');
+      if (Array.isArray(cookies) && cookies.length) {
+        meta.cookies = cookies;
+        const vinted = cookies.filter((c) => /(^|\.)vinted\./.test(c.domain)).length;
+        const google = cookies.filter((c) => /(^|\.)google\./.test(c.domain)).length;
+        logInfo(`Handoff : ${cookies.length} cookies capturés (${google} Google, ${vinted} Vinted)`);
+      }
+    } catch (e) {
+      logWarn(`Handoff : lecture des cookies source échouée (${e.message}) — le profil sera transféré sans session, à reconnecter côté cible`);
+    }
+  }
+
   const metaBuf = Buffer.from(JSON.stringify(meta), 'utf8');
   const metaLen = Buffer.alloc(4); metaLen.writeUInt32BE(metaBuf.length, 0);
   const dirBuf = fs.existsSync(p.dir) ? packDir(p.dir) : Buffer.alloc(4);
@@ -243,8 +264,8 @@ async function transferTo(profileId, target) {
   const shared = computeSharedSecret(srcPriv, tgtPub);
   const { aesKey, verifCode } = deriveKeys(shared);
 
-  logInfo(`Handoff : empaquetage de ${p.name} (gzip)…`);
-  const plaintext = packProfile(p);
+  logInfo(`Handoff : empaquetage de ${p.name} (gzip + cookies portables)…`);
+  const plaintext = await packProfile(p);
   logInfo(`Handoff : empaquetage terminé (${(plaintext.length / 1024 / 1024).toFixed(1)} Mo compressés), chiffrement…`);
   const ciphertext = encryptBlob(aesKey, plaintext);
 
@@ -378,6 +399,21 @@ async function acceptPending(handoffId, newProfileObj) {
   extractDir(local.dir);
   st.profiles.push(local);
   cfg.save();
+
+  // Ré-injection des cookies portables via CDP → Chromium les re-chiffre avec la clé locale.
+  // On fait ça en arrière-plan pour ne pas bloquer la réponse ; l'UI du dock affiche le progrès.
+  if (Array.isArray(profileMeta.cookies) && profileMeta.cookies.length && cfg.importCookiesForProfile) {
+    const cookies = profileMeta.cookies;
+    const google = cookies.filter((c) => /(^|\.)google\./.test(c.domain)).length;
+    const vinted = cookies.filter((c) => /(^|\.)vinted\./.test(c.domain)).length;
+    logInfo(`Handoff : ré-injection de ${cookies.length} cookies (${google} Google, ${vinted} Vinted)…`);
+    cfg.importCookiesForProfile(local.id, cookies)
+      .then((r) => {
+        if (r && r.ok) logInfo(`Handoff : cookies réinjectés dans ${local.name} (session restaurée)`);
+        else logWarn(`Handoff : ré-injection cookies échouée — ${r?.error || 'erreur inconnue'}`);
+      })
+      .catch((e) => logWarn(`Handoff : ré-injection cookies : ${e.message}`));
+  }
 
   // Marque consommé côté GB SHOP
   await cfg.request({ path: `/api/gb/profile-handoff/${handoffId}/consume`, method: 'POST' });
