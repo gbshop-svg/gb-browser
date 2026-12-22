@@ -2470,18 +2470,30 @@ async function _readSourceCookiesOnce(userDataDir, profileDirectory, basicMode) 
 
 // Essaie de lire les cookies dans les deux modes (clé OS native puis basic) et prend le plus grand résultat non vide
 async function readSourceCookies(userDataDir, profileDirectory) {
-  // Premier essai : mode défaut (Keychain/DPAPI). Les profils créés sans --password-store=basic en ont besoin
-  let bestResult = [];
+  // Essaie les 2 modes de chiffrement (Keychain/DPAPI par défaut, puis basic) et fusionne les cookies.
+  // Un profil peut avoir un mix de cookies anciens (Keychain) et récents (basic) dans la même DB.
+  const seen = new Map(); // clé unique : domain|path|name → cookie
+  const diag = [];
   for (const basicMode of [false, true]) {
     try {
       const r = await _readSourceCookiesOnce(userDataDir, profileDirectory, basicMode);
-      if (Array.isArray(r) && r.length > bestResult.length) bestResult = r;
-      if (bestResult.length > 50) break; // assez pour un profil connecté
+      if (Array.isArray(r)) {
+        for (const c of r) {
+          const key = `${c.domain}|${c.path}|${c.name}`;
+          // Garde la version la plus récente si doublon (expirationDate plus tardive, ou juste la 2e lu)
+          if (!seen.has(key) || (c.value && c.value.length > (seen.get(key).value || '').length)) {
+            seen.set(key, c);
+          }
+        }
+        diag.push(`${basicMode ? 'basic' : 'keychain'}:${r.length}`);
+      }
     } catch (e) {
-      // continue avec l'autre mode
+      diag.push(`${basicMode ? 'basic' : 'keychain'}:erreur`);
     }
   }
-  return bestResult;
+  const merged = Array.from(seen.values());
+  log(`Handoff debug : readSourceCookies modes [${diag.join(', ')}] → ${merged.length} cookies uniques`, 'info');
+  return merged;
 }
 
 // Relit les cookies de la source et les injecte dans le profil GB importé
