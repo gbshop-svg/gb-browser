@@ -2442,6 +2442,7 @@ async function readSourceCookies(userDataDir, profileDirectory) {
       '--no-first-run', '--no-default-browser-check',
       `--load-extension=${extDir}`,
       '--disable-features=DisableLoadExtensionCommandLineSwitch',
+      '--password-store=basic', // 22/12 pm : indispensable, sinon Brave ne peut pas déchiffrer les cookies du profil (chiffrés avec la clé basic)
       'about:blank',
     ], { stdio: 'ignore' });
     let exited = false;
