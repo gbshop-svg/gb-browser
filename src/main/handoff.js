@@ -226,7 +226,8 @@ function unpackProfile(blob) {
   return { meta, extractDir: (toPath) => unpackDir(toPath, dirBlob) };
 }
 
-/** Prend N profils et retourne un bundle unique (V3). Appelle packProfile pour chacun puis concatène. */
+/** Prend N profils et retourne un bundle unique (V3). Chaque profil est gzippé individuellement
+ * pour éviter de tenir toute la payload non-compressée en mémoire à la fois. */
 async function packProfiles(profiles) {
   const perProfile = [];
   for (const p of profiles) {
@@ -248,20 +249,22 @@ async function packProfiles(profiles) {
     }
     const metaBuf = Buffer.from(JSON.stringify(meta), 'utf8');
     const metaLen = Buffer.alloc(4); metaLen.writeUInt32BE(metaBuf.length, 0);
-    const dirBuf = fs.existsSync(p.dir) ? packDir(p.dir) : Buffer.alloc(4);
+    // Gzip chaque dossier individuellement pour que la payload V3 soit déjà compressée
+    const dirBuf = fs.existsSync(p.dir) ? zlib.gzipSync(packDir(p.dir), { level: 6 }) : Buffer.alloc(0);
     const dirLen = Buffer.alloc(4); dirLen.writeUInt32BE(dirBuf.length, 0);
     perProfile.push(Buffer.concat([metaLen, metaBuf, dirLen, dirBuf]));
   }
   const nbBuf = Buffer.alloc(4); nbBuf.writeUInt32BE(profiles.length, 0);
-  const uncompressed = Buffer.concat([nbBuf, ...perProfile]);
-  const gz = zlib.gzipSync(uncompressed, { level: 6 });
-  return Buffer.concat([PACK_V3_MAGIC, gz]);
+  // Le bundle final n'est PAS re-gzippé (déjà compressé profil par profil)
+  const body = Buffer.concat([nbBuf, ...perProfile]);
+  return Buffer.concat([PACK_V3_MAGIC, body]);
 }
 
 /** Déballe un bundle V3 ou un V2 simple. Retourne toujours un array [{meta, extractDir}]. */
 function unpackProfiles(blob) {
   if (blob.length >= 4 && blob.slice(0, 4).equals(PACK_V3_MAGIC)) {
-    const payload = zlib.gunzipSync(blob.slice(4));
+    // V3 : chaque dossier est déjà gzippé individuellement (pas de gunzip global)
+    const payload = blob.slice(4);
     const nb = payload.readUInt32BE(0);
     let off = 4;
     const out = [];
@@ -270,9 +273,14 @@ function unpackProfiles(blob) {
       const meta = JSON.parse(payload.slice(off, off + metaLen).toString('utf8'));
       off += metaLen;
       const dirLen = payload.readUInt32BE(off); off += 4;
-      const dirBlob = payload.slice(off, off + dirLen);
+      const dirGz = payload.slice(off, off + dirLen);
       off += dirLen;
-      out.push({ meta, extractDir: (toPath) => unpackDir(toPath, dirBlob) });
+      // Décompresse à la volée lors de l'extraction (économise la RAM si gros bundle)
+      out.push({ meta, extractDir: (toPath) => {
+        if (dirGz.length === 0) return;
+        const dirBlob = zlib.gunzipSync(dirGz);
+        unpackDir(toPath, dirBlob);
+      }});
     }
     return out;
   }
@@ -516,6 +524,12 @@ async function acceptPending(handoffId, newProfileObj) {
   } else {
     logInfo(`Handoff : ${created.length} profils reçus et prêts — ${created.map((c) => c.local.name).join(', ')}`);
   }
+  // Auto re-startWaiting pour permettre les bundles séquentiels (si batch > taille max).
+  setTimeout(() => {
+    startWaiting().then((r) => {
+      if (r && r.ok) logInfo(`Handoff : prêt pour un prochain bundle (batch continu)`);
+    }).catch(() => {});
+  }, 800);
   return {
     ok: true,
     profile: created[0].local,                              // rétrocompat (ancien renderer)

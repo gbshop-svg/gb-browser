@@ -262,12 +262,22 @@ function getPickedProfileIds() {
 
 async function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
-// Envoie N profils dans UN SEUL bundle chiffré (le récepteur accepte 1 fois, crée N profils d'un coup)
-async function batchTransferProfiles(profileIds, targetLabel, targetPubkey, handoffId) {
+// Envoie N profils en les groupant par bundles de BUNDLE_SIZE (limite mémoire).
+// Chaque bundle = 1 chiffrement + 1 demande à accepter côté récepteur (grâce à l'auto-restart).
+const BUNDLE_SIZE = 5; // max profils par bundle pour éviter "Array buffer allocation failed"
+
+async function batchTransferProfiles(profileIds, targetLabel, targetPubkey, firstHandoffId) {
   const total = profileIds.length;
   const names = profileIds.map((id) => S.data.profiles.find((x) => x.id === id)?.name || id);
-  const body = `<p>Envoi de <b>${total}</b> profil(s) vers <b>${esc(targetLabel)}</b> en un seul paquet.</p>
-    <p class="hint">${esc(targetLabel)} n'aura qu'<b>une seule</b> demande à accepter : les ${total} profils seront créés d'un coup.</p>
+  // Split en bundles
+  const bundles = [];
+  for (let i = 0; i < profileIds.length; i += BUNDLE_SIZE) {
+    bundles.push(profileIds.slice(i, i + BUNDLE_SIZE));
+  }
+  const bundleWord = bundles.length === 1 ? '1 paquet' : `${bundles.length} paquets de ${BUNDLE_SIZE} max`;
+  const acceptWord = bundles.length === 1 ? 'une seule' : `${bundles.length}`;
+  const body = `<p>Envoi de <b>${total}</b> profil(s) vers <b>${esc(targetLabel)}</b> en ${bundleWord}.</p>
+    <p class="hint">${esc(targetLabel)} aura <b>${acceptWord}</b> demande(s) à accepter.</p>
     <div style="margin-top:12px">
       <div style="height:8px;background:rgba(255,255,255,.1);border-radius:4px;overflow:hidden">
         <div id="gb-batch-bar" style="height:100%;background:linear-gradient(90deg,#60a5fa,#8b5cf6);width:0%;transition:width .3s"></div>
@@ -284,22 +294,52 @@ async function batchTransferProfiles(profileIds, targetLabel, targetPubkey, hand
     if (s) s.textContent = msg;
     if (b && pct != null) b.style.width = `${pct}%`;
   };
-  setStatus(`Empaquetage de ${total} profil(s) + capture cookies…`, 10);
-  const res = await gb.invoke('handoff:transferManyTo', profileIds, { id: handoffId, targetPubkey });
-  if (!res || !res.ok) {
-    setStatus(`Empaquetage échoué : ${res?.error || 'erreur'}`, 100);
-    toast(`Empaquetage échoué : ${res?.error || 'erreur'}`, 'err');
-    return;
+
+  let currentHandoffId = firstHandoffId;
+  let okBundles = 0, failBundles = 0;
+  for (let i = 0; i < bundles.length; i++) {
+    const bundle = bundles[i];
+    // Attendre que le target soit prêt (il peut être en attente ou pas selon accept/re-startWaiting)
+    if (i > 0) {
+      setStatus(`Bundle ${i + 1}/${bundles.length} — en attente que ${esc(targetLabel)} soit prêt…`, (i / bundles.length) * 100);
+      let targetFound = null;
+      for (let attempt = 0; attempt < 120 && !targetFound; attempt++) {
+        await sleep(2000);
+        const tg = await gb.invoke('handoff:listWaitingTargets');
+        if (tg && tg.ok && Array.isArray(tg.targets)) {
+          targetFound = tg.targets.find((t) => t.targetPubkey === targetPubkey && t.id !== currentHandoffId);
+        }
+      }
+      if (!targetFound) {
+        failBundles += (bundles.length - i);
+        setStatus(`${targetLabel} n'est pas revenu en attente — abandon des bundles restants.`, (i / bundles.length) * 100);
+        break;
+      }
+      currentHandoffId = targetFound.id;
+    }
+    setStatus(`Bundle ${i + 1}/${bundles.length} — empaquetage de ${bundle.length} profil(s)…`, (i / bundles.length) * 100 + 5);
+    const res = await gb.invoke('handoff:transferManyTo', bundle, { id: currentHandoffId, targetPubkey });
+    if (!res || !res.ok) {
+      failBundles++;
+      setStatus(`Bundle ${i + 1}/${bundles.length} — empaquetage échoué : ${res?.error || 'erreur'}`, (i / bundles.length) * 100);
+      await sleep(2000);
+      continue;
+    }
+    setStatus(`Bundle ${i + 1}/${bundles.length} — envoi (${(res.size / 1024 / 1024).toFixed(1)} Mo)…`, ((i + 0.5) / bundles.length) * 100);
+    const cres = await gb.invoke('handoff:confirmTransfer', res.handoffId);
+    if (!cres || !cres.ok) {
+      failBundles++;
+      setStatus(`Bundle ${i + 1}/${bundles.length} — envoi échoué : ${cres?.error || 'erreur'}`, ((i + 0.5) / bundles.length) * 100);
+      await sleep(2000);
+      continue;
+    }
+    okBundles++;
+    setStatus(`Bundle ${i + 1}/${bundles.length} envoyé ✓ (${bundle.length} profil(s) à accepter)`, ((i + 1) / bundles.length) * 100);
+    await sleep(1500);
   }
-  setStatus(`Envoi des chunks chiffrés (${(res.size / 1024 / 1024).toFixed(1)} Mo)…`, 50);
-  const cres = await gb.invoke('handoff:confirmTransfer', res.handoffId);
-  if (!cres || !cres.ok) {
-    setStatus(`Envoi échoué : ${cres?.error || 'erreur'}`, 100);
-    toast(`Envoi échoué : ${cres?.error || 'erreur'}`, 'err');
-    return;
-  }
-  setStatus(`Envoyé ✓ — ${total} profil(s) en attente d'acceptation sur ${esc(targetLabel)}`, 100);
-  toast(`${total} profil(s) envoyé(s) à ${targetLabel} — à accepter (1 fois)`, 'ok');
+  const msg = `${okBundles} bundle(s) envoyé(s)${failBundles ? `, ${failBundles} échec(s)` : ''}`;
+  setStatus(`Terminé : ${msg}`, 100);
+  toast(`Batch terminé — ${msg}`, failBundles ? 'err' : 'ok');
   loadSync();
 }
 
