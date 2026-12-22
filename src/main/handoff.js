@@ -396,21 +396,55 @@ async function confirmTransfer(handoffId) {
   if (!init.ok) return { ok: false, error: init.data?.error || init.error || 'init échoué' };
   logInfo(`Handoff : init OK, ${totalChunks} chunk(s) à envoyer (${(totalSize / 1024 / 1024).toFixed(1)} Mo)`);
 
-  // Étape 2 : upload séquentiel des chunks (séquentiel = pas de fuite mémoire + ordre garanti côté serveur)
-  for (let i = 0; i < totalChunks; i++) {
+  // Étape 2 : upload parallélisé des chunks (3 à la fois) avec retry 3x + timeout 5min
+  // L'ordre d'arrivée des chunks n'importe pas car append_chunk utilise chunk_index comme PK.
+  const CHUNK_TIMEOUT_MS = 300000;
+  const MAX_RETRY = 3;
+  const PARALLEL = 3; // nombre de chunks envoyés simultanément
+  let chunksSent = 0;
+  let anyError = null;
+
+  async function sendOneChunk(i) {
+    if (anyError) return; // abort si un chunk a déjà fail définitivement
     const chunk = stg.ciphertext.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
-    const r = await cfg.request({
-      path: `/api/gb/profile-handoff/${handoffId}/chunk?index=${i}`, method: 'POST',
-      body: { data: chunk.toString('base64url') },
-    });
-    if (!r.ok) return { ok: false, error: `chunk ${i + 1}/${totalChunks} : ${r.data?.error || r.error}`, chunksSent: i };
-    logInfo(`Handoff : chunk ${i + 1}/${totalChunks} envoyé (${(chunk.length / 1024 / 1024).toFixed(1)} Mo)`);
+    let lastErr = null;
+    for (let attempt = 1; attempt <= MAX_RETRY; attempt++) {
+      const r = await cfg.request({
+        path: `/api/gb/profile-handoff/${handoffId}/chunk?index=${i}`, method: 'POST',
+        body: { data: chunk.toString('base64url') },
+        timeout: CHUNK_TIMEOUT_MS,
+      });
+      if (r.ok) {
+        chunksSent++;
+        logInfo(`Handoff : chunk ${i + 1}/${totalChunks} envoyé (${(chunk.length / 1024 / 1024).toFixed(1)} Mo) — ${chunksSent}/${totalChunks} OK`);
+        return;
+      }
+      lastErr = r.data?.error || r.error || 'erreur inconnue';
+      if (attempt < MAX_RETRY) {
+        logInfo(`Handoff : chunk ${i + 1}/${totalChunks} échec ${attempt}/${MAX_RETRY} (${lastErr}) — retry dans ${attempt * 2}s`);
+        await new Promise((r) => setTimeout(r, attempt * 2000));
+      }
+    }
+    anyError = anyError || `chunk ${i + 1}/${totalChunks} : ${lastErr} (après ${MAX_RETRY} tentatives)`;
   }
+
+  // Pool d'envoi : garde toujours PARALLEL workers actifs tant qu'il reste des chunks
+  const indices = Array.from({ length: totalChunks }, (_, i) => i);
+  let nextIndex = 0;
+  async function worker() {
+    while (nextIndex < totalChunks && !anyError) {
+      const myIdx = nextIndex++;
+      await sendOneChunk(myIdx);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(PARALLEL, totalChunks) }, () => worker()));
+  if (anyError) return { ok: false, error: anyError, chunksSent };
 
   // Étape 3 : finalize — scelle avec verifCode, rend le handoff visible à la cible
   const fin = await cfg.request({
     path: `/api/gb/profile-handoff/${handoffId}/finalize`, method: 'POST',
     body: { verifCode: stg.verifCode },
+    timeout: 180000, // finalize fait un string_agg sur tous les chunks, peut être lent
   });
   if (!fin.ok) return { ok: false, error: fin.data?.error || fin.error || 'finalize échoué' };
   logInfo(`Handoff : transfert complet (${handoffId.slice(0, 8)}…), ${(totalSize / 1024 / 1024).toFixed(1)} Mo chiffrés envoyés`);

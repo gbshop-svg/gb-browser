@@ -20,6 +20,11 @@ S.sync = {
 
 async function loadSync(showBusy = true) {
   if (showBusy) S.sync.loading = true;
+  // Reset auto du flag batch au bout de 10min pour éviter qu'il reste coincé après un plantage
+  if (S.sync._batchRunning && S.sync._batchStartedAt && (Date.now() - S.sync._batchStartedAt) > 10 * 60 * 1000) {
+    S.sync._batchRunning = false;
+    S.sync._batchStartedAt = null;
+  }
   try {
     const [st, dev, avail, hState, pending, targets] = await Promise.all([
       gb.invoke('sync:state'),
@@ -264,7 +269,7 @@ async function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
 // Envoie N profils en les groupant par bundles de BUNDLE_SIZE (limite mémoire).
 // Chaque bundle = 1 chiffrement + 1 demande à accepter côté récepteur (grâce à l'auto-restart).
-const BUNDLE_SIZE = 5; // max profils par bundle pour éviter "Array buffer allocation failed"
+const BUNDLE_SIZE = 1; // max profils par bundle pour éviter "Array buffer allocation failed"
 
 async function batchTransferProfiles(profileIds, targetLabel, targetPubkey, firstHandoffId) {
   const total = profileIds.length;
@@ -424,12 +429,25 @@ Object.assign(ACTIONS, {
     if (el) el.textContent = `0 sélectionné(s)`;
   },
   'handoff-batch-start': async (el) => {
+    if (el.dataset.locked === '1') return; // garde-fou anti double-clic
+    el.dataset.locked = '1';
+    el.disabled = true;
+    const original = el.innerHTML;
+    el.innerHTML = '<span class="spin"></span>Envoi en cours…';
     const ids = getPickedProfileIds();
-    if (!ids.length) { toast('Aucun profil sélectionné', 'err'); return; }
+    if (!ids.length) { toast('Aucun profil sélectionné', 'err'); el.dataset.locked = ''; el.disabled = false; el.innerHTML = original; return; }
+    if (S.sync._batchRunning) { toast('Un batch est déjà en cours', 'err'); return; }
+    S.sync._batchRunning = true;
+    S.sync._batchStartedAt = Date.now();
     const targetLabel = el.dataset.targetLabel;
     const targetPubkey = el.dataset.targetPubkey;
     const handoffId = el.dataset.handoff;
-    await batchTransferProfiles(ids, targetLabel, targetPubkey, handoffId);
+    try {
+      await batchTransferProfiles(ids, targetLabel, targetPubkey, handoffId);
+    } finally {
+      S.sync._batchRunning = false;
+      S.sync._batchStartedAt = null;
+    }
   },
   'handoff-start-transfer': async (el) => {
     const profileId = el.dataset.profile;

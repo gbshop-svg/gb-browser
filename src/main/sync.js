@@ -115,7 +115,7 @@ function apiBase() {
   return (getStore().settings.gbUrl || 'https://app.groupebarbaray.com').replace(/\/+$/, '');
 }
 
-function request({ path: p, method = 'GET', body = null, auth = 'device' }) {
+function request({ path: p, method = 'GET', body = null, auth = 'device', timeout = 60000 }) {
   return new Promise((resolve) => {
     const base = apiBase();
     const url = new URL(base + p);
@@ -151,7 +151,7 @@ function request({ path: p, method = 'GET', body = null, auth = 'device' }) {
         resolve({ ok, status: res.statusCode, data: parsed });
       });
     });
-    req.setTimeout(60000, () => { req.destroy(new Error("timeout")); });
+    req.setTimeout(timeout, () => { req.destroy(new Error("timeout")); });
     req.on('error', (e) => resolve({ ok: false, status: 0, error: e.message }));
     if (payload) req.write(payload);
     req.end();
