@@ -187,10 +187,18 @@ async function packProfile(p) {
         const vinted = cookies.filter((c) => /(^|\.)vinted\./.test(c.domain)).length;
         const google = cookies.filter((c) => /(^|\.)google\./.test(c.domain)).length;
         logInfo(`Handoff : ${cookies.length} cookies capturés (${google} Google, ${vinted} Vinted)`);
+      } else {
+        const diag = cookies === null ? 'null'
+          : cookies === undefined ? 'undefined'
+          : Array.isArray(cookies) ? `array vide (${cookies.length})`
+          : `type ${typeof cookies} — ${JSON.stringify(cookies).slice(0, 100)}`;
+        logWarn(`Handoff : readSourceCookies a retourné ${diag} — profil transféré sans session (reconnexion requise)`);
       }
     } catch (e) {
       logWarn(`Handoff : lecture des cookies source échouée (${e.message}) — le profil sera transféré sans session, à reconnecter côté cible`);
     }
+  } else {
+    logWarn(`Handoff : fonction readSourceCookies non configurée (${!!cfg.readSourceCookies}) ou profil dir absent (${!fs.existsSync(p.dir)})`);
   }
 
   const metaBuf = Buffer.from(JSON.stringify(meta), 'utf8');
