@@ -1,4 +1,5 @@
-// Transfert de profil complet (canal B) : GB Browser ↔ GB Browser via GB SHOP relais chiffré (22/12).
+// Transfert de profil complet (canal B) : GB Browser ↔ GB Browser via GB SHOP relais chiffré.
+// v2.9.60 (22/12) : ajout gzip du plaintext + upload/download chunked (5 MB) pour passer Cloudflare Tunnel.
 //
 // Crypto :
 //   • X25519 ECDH pour l'échange de clés (clés privées ne quittent jamais l'appareil)
@@ -6,19 +7,23 @@
 //   • AES-256-GCM pour chiffrer le blob (authentifié : toute modification détectée au déchiffrement)
 //   • Code de vérification : 4 chiffres dérivés du secret partagé, affichés sur les deux appareils
 //
-// GB SHOP voit : pubkeys publiques + ciphertext opaque + verif_code. Jamais les clés privées,
-// jamais le dossier Chromium en clair, jamais les cookies/sessions/proxy.
+// Transport : plaintext gzippé AVANT chiffrement (gain 50-70% sur un profil Chromium : SQLite+JSON).
+//             Upload chunked en morceaux de 5 MB pour passer sous les limites de reverse-proxy
+//             (Cloudflare Tunnel notamment : ~100 MB par requête).
 
 const https = require('https');
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const zlib = require('zlib');
 
 // ── Configuration (injecté par index.js) ─────────────────────────────────────────────
 let cfg = null;
 let waitingState = null;           // { handoffId, privateKey, publicKey, expiresAt } quand on attend un transfert
 let activeTransfers = new Map();    // handoffId → { profileId, privateKey, sharedSecret } quand on envoie
+
+const CHUNK_SIZE = 5 * 1024 * 1024; // 5 MB — safe sous toutes les limites de reverse-proxy courantes
 
 function configure({ store, save, log, request }) {
   cfg = { store, save, log, request };
@@ -150,27 +155,44 @@ function unpackDir(root, blob) {
 }
 
 // ── Packaging complet du profil (dir + proxy + metadata) ─────────────────────────────
+//
+// Format v1 (non compressé) : [4 octets metaLen BE][metaJSON][tarBuf]
+// Format v2 (gzippé) :        'GBP2' (4 octets magic) + gzip([4 octets metaLen BE][metaJSON][tarBuf])
+//
+// v2 réduit typiquement le ciphertext final de 50-70 % (SQLite, JSON, LevelDB sont très compressibles).
+
+const PACK_V2_MAGIC = Buffer.from('GBP2', 'ascii');
 
 const PROFILE_SYNC_FIELDS = [
   'name', 'notes', 'tags', 'dotbAccountId', 'dotbAccountLabel',
   'status', 'startUrl', 'keepAlive', 'dotbAuto', 'autoWarm',
 ];
 
-/** Prend un profil local et retourne le plaintext à chiffrer : metadata + dir compressé. */
+/** Prend un profil local et retourne le plaintext à chiffrer : magic + gzip(metadata + dir). */
 function packProfile(p) {
-  const meta = { version: 1, proxy: p.proxy || '', fields: {} };
+  const meta = { version: 2, proxy: p.proxy || '', fields: {} };
   for (const k of PROFILE_SYNC_FIELDS) if (p[k] !== undefined) meta.fields[k] = p[k];
   const metaBuf = Buffer.from(JSON.stringify(meta), 'utf8');
   const metaLen = Buffer.alloc(4); metaLen.writeUInt32BE(metaBuf.length, 0);
   const dirBuf = fs.existsSync(p.dir) ? packDir(p.dir) : Buffer.alloc(4);
-  return Buffer.concat([metaLen, metaBuf, dirBuf]);
+  const uncompressed = Buffer.concat([metaLen, metaBuf, dirBuf]);
+  const gz = zlib.gzipSync(uncompressed, { level: 6 }); // level 6 = bon compromis vitesse/ratio
+  return Buffer.concat([PACK_V2_MAGIC, gz]);
 }
 
-/** Inverse de packProfile. Retourne { meta, extractDir(toPath) }. */
+/** Inverse de packProfile. Détecte v1/v2 par le magic. Retourne { meta, extractDir(toPath) }. */
 function unpackProfile(blob) {
-  const metaLen = blob.readUInt32BE(0);
-  const meta = JSON.parse(blob.slice(4, 4 + metaLen).toString('utf8'));
-  const dirBlob = blob.slice(4 + metaLen);
+  let payload;
+  if (blob.length >= 4 && blob.slice(0, 4).equals(PACK_V2_MAGIC)) {
+    // v2 : magic + gzip
+    payload = zlib.gunzipSync(blob.slice(4));
+  } else {
+    // v1 : plaintext direct (rétrocompat au cas où un vieux Mac envoie)
+    payload = blob;
+  }
+  const metaLen = payload.readUInt32BE(0);
+  const meta = JSON.parse(payload.slice(4, 4 + metaLen).toString('utf8'));
+  const dirBlob = payload.slice(4 + metaLen);
   return { meta, extractDir: (toPath) => unpackDir(toPath, dirBlob) };
 }
 
@@ -221,36 +243,58 @@ async function transferTo(profileId, target) {
   const shared = computeSharedSecret(srcPriv, tgtPub);
   const { aesKey, verifCode } = deriveKeys(shared);
 
-  logInfo(`Handoff : empaquetage de ${p.name}…`);
+  logInfo(`Handoff : empaquetage de ${p.name} (gzip)…`);
   const plaintext = packProfile(p);
-  logInfo(`Handoff : empaquetage terminé (${(plaintext.length / 1024 / 1024).toFixed(1)} Mo), chiffrement…`);
+  logInfo(`Handoff : empaquetage terminé (${(plaintext.length / 1024 / 1024).toFixed(1)} Mo compressés), chiffrement…`);
   const ciphertext = encryptBlob(aesKey, plaintext);
 
   // La vérification se fait ici : on garde le handoff en "staging" côté client,
-  // on affiche le verifCode, et on n'appelle l'API loadCiphertext qu'après confirmation de l'utilisateur.
+  // on affiche le verifCode, et on n'envoie les chunks qu'après confirmation de l'utilisateur.
   activeTransfers.set(target.id, {
     profileId, target, srcPubRaw, ciphertext, verifCode,
   });
   return { ok: true, handoffId: target.id, verifCode, size: ciphertext.length };
 }
 
-/** Confirme et envoie réellement le ciphertext à GB SHOP. */
+/** Confirme et envoie réellement le ciphertext à GB SHOP (chunks de 5 MB + finalize). */
 async function confirmTransfer(handoffId) {
   const stg = activeTransfers.get(handoffId);
   if (!stg) return { ok: false, error: 'transfert introuvable (déjà confirmé ou annulé ?)' };
   activeTransfers.delete(handoffId);
 
-  const res = await cfg.request({
-    path: '/api/gb/profile-handoff', method: 'POST',
+  const totalSize = stg.ciphertext.length;
+  const totalChunks = Math.max(1, Math.ceil(totalSize / CHUNK_SIZE));
+
+  // Étape 1 : init — déclare taille + nombre de chunks, verrouille le handoff pour ce device source
+  const init = await cfg.request({
+    path: `/api/gb/profile-handoff/${handoffId}/init`, method: 'POST',
     body: {
-      handoffId,
       sourcePubkey: stg.srcPubRaw.toString('base64url'),
-      ciphertext: stg.ciphertext.toString('base64url'),
-      verifCode: stg.verifCode,
+      totalSize,
+      totalChunks,
     },
   });
-  if (!res.ok) return { ok: false, error: res.data?.error || res.error };
-  logInfo(`Handoff : transfert envoyé (${handoffId.slice(0, 8)}…), ${(stg.ciphertext.length / 1024 / 1024).toFixed(1)} Mo chiffrés`);
+  if (!init.ok) return { ok: false, error: init.data?.error || init.error || 'init échoué' };
+  logInfo(`Handoff : init OK, ${totalChunks} chunk(s) à envoyer (${(totalSize / 1024 / 1024).toFixed(1)} Mo)`);
+
+  // Étape 2 : upload séquentiel des chunks (séquentiel = pas de fuite mémoire + ordre garanti côté serveur)
+  for (let i = 0; i < totalChunks; i++) {
+    const chunk = stg.ciphertext.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
+    const r = await cfg.request({
+      path: `/api/gb/profile-handoff/${handoffId}/chunk?index=${i}`, method: 'POST',
+      body: { data: chunk.toString('base64url') },
+    });
+    if (!r.ok) return { ok: false, error: `chunk ${i + 1}/${totalChunks} : ${r.data?.error || r.error}`, chunksSent: i };
+    logInfo(`Handoff : chunk ${i + 1}/${totalChunks} envoyé (${(chunk.length / 1024 / 1024).toFixed(1)} Mo)`);
+  }
+
+  // Étape 3 : finalize — scelle avec verifCode, rend le handoff visible à la cible
+  const fin = await cfg.request({
+    path: `/api/gb/profile-handoff/${handoffId}/finalize`, method: 'POST',
+    body: { verifCode: stg.verifCode },
+  });
+  if (!fin.ok) return { ok: false, error: fin.data?.error || fin.error || 'finalize échoué' };
+  logInfo(`Handoff : transfert complet (${handoffId.slice(0, 8)}…), ${(totalSize / 1024 / 1024).toFixed(1)} Mo chiffrés envoyés`);
   return { ok: true };
 }
 
@@ -268,7 +312,7 @@ async function listPending() {
 }
 
 /**
- * La cible accepte un transfert : télécharge, déchiffre, reconstruit le dir, crée un profil local.
+ * La cible accepte un transfert : télécharge (chunked), déchiffre, dégzippe, reconstruit le dir, crée un profil.
  * L'utilisateur doit avoir vérifié visuellement que le verif_code affiché par la source correspond
  * à celui affiché ici AVANT d'appeler cette fonction.
  */
@@ -277,14 +321,11 @@ async function acceptPending(handoffId, newProfileObj) {
     return { ok: false, error: 'pas en attente pour ce handoff' };
   }
 
-  // Récupère les métadonnées + ciphertext
+  // Récupère les métadonnées
   const meta = await cfg.request({ path: '/api/gb/profile-handoff/pending' });
   if (!meta.ok) return { ok: false, error: meta.data?.error || meta.error };
   const hoff = (meta.data.handoffs || []).find((h) => h.id === handoffId);
   if (!hoff) return { ok: false, error: 'handoff disparu' };
-
-  const dl = await cfg.request({ path: `/api/gb/profile-handoff/${handoffId}`, method: 'GET' });
-  if (!dl.ok) return { ok: false, error: dl.data?.error || dl.error };
 
   // Dérive la même clé AES via ECDH (notre privée + source pubkey)
   const srcPub = importPublicKey(Buffer.from(hoff.sourcePubkey, 'base64url'));
@@ -297,14 +338,38 @@ async function acceptPending(handoffId, newProfileObj) {
     return { ok: false, error: 'code de vérification incohérent — transfert annulé pour sécurité' };
   }
 
+  // Download chunked : la cible interroge chunk par chunk
+  const totalSize = hoff.ciphertextSize;
+  const totalChunks = Math.max(1, Math.ceil(totalSize / CHUNK_SIZE));
+  const pieces = [];
+  for (let i = 0; i < totalChunks; i++) {
+    const r = await cfg.request({
+      path: `/api/gb/profile-handoff/${handoffId}/chunk?index=${i}`, method: 'GET',
+    });
+    if (!r.ok || !r.data?.data) return { ok: false, error: `download chunk ${i + 1}/${totalChunks} : ${r.data?.error || r.error}` };
+    pieces.push(Buffer.from(r.data.data, 'base64url'));
+    logInfo(`Handoff : chunk ${i + 1}/${totalChunks} reçu`);
+  }
+  const ciphertext = Buffer.concat(pieces);
+  if (ciphertext.length !== totalSize) {
+    return { ok: false, error: `taille ciphertext reçue (${ciphertext.length}) ≠ annoncée (${totalSize})` };
+  }
+
   let plaintext;
   try {
-    plaintext = decryptBlob(aesKey, Buffer.from(dl.data.ciphertext, 'base64url'));
+    plaintext = decryptBlob(aesKey, ciphertext);
   } catch (e) {
     return { ok: false, error: 'déchiffrement échoué : ' + e.message };
   }
 
-  const { meta: profileMeta, extractDir } = unpackProfile(plaintext);
+  let unpackResult;
+  try {
+    unpackResult = unpackProfile(plaintext);
+  } catch (e) {
+    return { ok: false, error: 'décompression/parse échoué : ' + e.message };
+  }
+  const { meta: profileMeta, extractDir } = unpackResult;
+
   const st = getStore();
   st.counter += 1;
   const local = newProfileObj(st.counter, profileMeta.fields || {});

@@ -151,7 +151,7 @@ function request({ path: p, method = 'GET', body = null, auth = 'device' }) {
         resolve({ ok, status: res.statusCode, data: parsed });
       });
     });
-    req.setTimeout(20000, () => { req.destroy(new Error('timeout')); });
+    req.setTimeout(60000, () => { req.destroy(new Error("timeout")); });
     req.on('error', (e) => resolve({ ok: false, status: 0, error: e.message }));
     if (payload) req.write(payload);
     req.end();
