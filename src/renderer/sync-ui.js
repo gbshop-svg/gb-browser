@@ -145,7 +145,7 @@ function renderHandoffCard() {
       return `<div class="setrow"><div class="st">
         <span>${kindIcon(kind)} ${esc(t.targetDeviceLabel)}</span>
         <span>Expire ${syncExpiresIn(t.expiresAt)}</span></div>
-        <button class="btn sm primary" data-act="handoff-pick-profile" data-handoff="${esc(t.id)}" data-target-label="${esc(t.targetDeviceLabel)}" data-target-pubkey="${esc(t.targetPubkey)}">Choisir un profil à envoyer</button></div>`;
+        <button class="btn sm primary" data-act="handoff-pick-profile" data-handoff="${esc(t.id)}" data-target-label="${esc(t.targetDeviceLabel)}" data-target-pubkey="${esc(t.targetPubkey)}" data-target-device-id="${esc(t.targetDeviceId)}">Choisir un profil à envoyer</button></div>`;
     }).join('');
   }
 
@@ -228,7 +228,7 @@ function openAcceptHandoffModal(handoffId, code, sourceLabel) {
   modal(title, body, footer, false);
 }
 
-function openPickProfileModal(handoffId, targetLabel, targetPubkey) {
+function openPickProfileModal(handoffId, targetLabel, targetPubkey, targetDeviceId) {
   const profiles = S.data.profiles.filter((p) => !p.sourcing && !p.closedByVinted);
   if (!profiles.length) {
     modal(`Transférer vers ${esc(targetLabel)}`, '<p class="hint">Aucun profil disponible à transférer.</p>', '', true);
@@ -247,7 +247,7 @@ function openPickProfileModal(handoffId, targetLabel, targetPubkey) {
     </div>
     ${rows}`;
   const footer = `<button class="btn ghost" data-close>Annuler</button>
-    <button class="btn primary" data-act="handoff-batch-start" data-handoff="${esc(handoffId)}" data-target-label="${esc(targetLabel)}" data-target-pubkey="${esc(targetPubkey)}">${ic('upload')}Envoyer les profils sélectionnés</button>`;
+    <button class="btn primary" data-act="handoff-batch-start" data-handoff="${esc(handoffId)}" data-target-label="${esc(targetLabel)}" data-target-pubkey="${esc(targetPubkey)}" data-target-device-id="${esc(targetDeviceId || '')}">${ic('upload')}Envoyer les profils sélectionnés</button>`;
   modal(`Transférer vers ${esc(targetLabel)}`, body, footer, false);
   // Mettre à jour le compteur au clic sur une checkbox
   setTimeout(() => {
@@ -271,7 +271,7 @@ async function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 // Chaque bundle = 1 chiffrement + 1 demande à accepter côté récepteur (grâce à l'auto-restart).
 const BUNDLE_SIZE = 1; // max profils par bundle pour éviter "Array buffer allocation failed"
 
-async function batchTransferProfiles(profileIds, targetLabel, targetPubkey, firstHandoffId) {
+async function batchTransferProfiles(profileIds, targetLabel, targetPubkey, firstHandoffId, targetDeviceId) {
   const total = profileIds.length;
   const names = profileIds.map((id) => S.data.profiles.find((x) => x.id === id)?.name || id);
   // Split en bundles
@@ -301,6 +301,7 @@ async function batchTransferProfiles(profileIds, targetLabel, targetPubkey, firs
   };
 
   let currentHandoffId = firstHandoffId;
+  let currentTargetPubkey = targetPubkey;
   let okBundles = 0, failBundles = 0;
   for (let i = 0; i < bundles.length; i++) {
     const bundle = bundles[i];
@@ -312,7 +313,11 @@ async function batchTransferProfiles(profileIds, targetLabel, targetPubkey, firs
         await sleep(2000);
         const tg = await gb.invoke('handoff:listWaitingTargets');
         if (tg && tg.ok && Array.isArray(tg.targets)) {
-          targetFound = tg.targets.find((t) => t.targetPubkey === targetPubkey && t.id !== currentHandoffId);
+          // On filtre par targetDeviceId (stable) car la targetPubkey change à chaque startWaiting
+          targetFound = tg.targets.find((t) => {
+            if (targetDeviceId && t.targetDeviceId) return t.targetDeviceId === targetDeviceId && t.id !== currentHandoffId;
+            return t.id !== currentHandoffId; // fallback si pas de deviceId connu
+          });
         }
       }
       if (!targetFound) {
@@ -321,9 +326,10 @@ async function batchTransferProfiles(profileIds, targetLabel, targetPubkey, firs
         break;
       }
       currentHandoffId = targetFound.id;
+      currentTargetPubkey = targetFound.targetPubkey; // important : nouvelle paire de clés = nouvelle pubkey
     }
     setStatus(`Bundle ${i + 1}/${bundles.length} — empaquetage de ${bundle.length} profil(s)…`, (i / bundles.length) * 100 + 5);
-    const res = await gb.invoke('handoff:transferManyTo', bundle, { id: currentHandoffId, targetPubkey });
+    const res = await gb.invoke('handoff:transferManyTo', bundle, { id: currentHandoffId, targetPubkey: currentTargetPubkey });
     if (!res || !res.ok) {
       failBundles++;
       setStatus(`Bundle ${i + 1}/${bundles.length} — empaquetage échoué : ${res?.error || 'erreur'}`, (i / bundles.length) * 100);
@@ -416,7 +422,7 @@ Object.assign(ACTIONS, {
       loadSync();
     }
   },
-  'handoff-pick-profile': (el) => openPickProfileModal(el.dataset.handoff, el.dataset.targetLabel, el.dataset.targetPubkey),
+  'handoff-pick-profile': (el) => openPickProfileModal(el.dataset.handoff, el.dataset.targetLabel, el.dataset.targetPubkey, el.dataset.targetDeviceId),
   'handoff-pick-all': () => {
     document.querySelectorAll('.gb-handoff-pick').forEach((cb) => { cb.checked = true; });
     const n = document.querySelectorAll('.gb-handoff-pick').length;
@@ -441,9 +447,10 @@ Object.assign(ACTIONS, {
     S.sync._batchStartedAt = Date.now();
     const targetLabel = el.dataset.targetLabel;
     const targetPubkey = el.dataset.targetPubkey;
+    const targetDeviceId = el.dataset.targetDeviceId;
     const handoffId = el.dataset.handoff;
     try {
-      await batchTransferProfiles(ids, targetLabel, targetPubkey, handoffId);
+      await batchTransferProfiles(ids, targetLabel, targetPubkey, handoffId, targetDeviceId);
     } finally {
       S.sync._batchRunning = false;
       S.sync._batchStartedAt = null;

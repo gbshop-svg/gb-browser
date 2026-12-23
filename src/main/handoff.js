@@ -400,7 +400,7 @@ async function confirmTransfer(handoffId) {
   // L'ordre d'arrivée des chunks n'importe pas car append_chunk utilise chunk_index comme PK.
   const CHUNK_TIMEOUT_MS = 300000;
   const MAX_RETRY = 3;
-  const PARALLEL = 3; // nombre de chunks envoyés simultanément
+  const PARALLEL = 1; // nombre de chunks envoyés simultanément
   let chunksSent = 0;
   let anyError = null;
 

@@ -158,6 +158,9 @@ function startHttpRelay(up) {
   return new Promise((resolve, reject) => {
     const authHeader = 'Basic ' + Buffer.from(`${up.user}:${up.pass}`).toString('base64');
     const sockets = new Set();
+    const RETRY_MAX = 3;         // nombre de tentatives upstream par CONNECT
+    const RETRY_DELAY = 400;     // ms entre tentatives
+    const UPSTREAM_TIMEOUT = 20000; // 20s pour établir une session CONNECT avec IPRoyal
 
     const server = http.createServer((req, res) => {
       const r = http.request({
@@ -171,40 +174,71 @@ function startHttpRelay(up) {
     server.on('connect', (req, client, head) => {
       sockets.add(client);
       client.on('close', () => sockets.delete(client));
-      const upstream = net.connect({ port: up.port, host: up.host, family: 4 }, () => { // 19/12 : IPv4 obligatoire vers le proxy amont
-        upstream.write(`CONNECT ${req.url} HTTP/1.1\r\nHost: ${req.url}\r\nProxy-Authorization: ${authHeader}\r\n\r\n`);
-      });
-      sockets.add(upstream);
-      upstream.on('close', () => sockets.delete(upstream));
-      let buf = Buffer.alloc(0);
-      const onData = (d) => {
-        buf = Buffer.concat([buf, d]);
-        const idx = buf.indexOf('\r\n\r\n');
-        if (idx === -1) return;
-        upstream.removeListener('data', onData);
-        const status = (buf.slice(0, idx).toString().split(' ')[1]) || '502';
-        if (status !== '200') {
-          client.end(`HTTP/1.1 ${status} Proxy Error\r\n\r\n`);
-          upstream.destroy();
-          return;
-        }
-        client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
-        const rest = buf.slice(idx + 4);
-        if (rest.length) client.write(rest);
-        if (head && head.length) upstream.write(head);
-        upstream.pipe(client);
-        client.pipe(upstream);
-      };
-      upstream.on('data', onData);
-      upstream.on('error', () => client.destroy());
-      client.on('error', () => upstream.destroy());
+      client.on('error', () => {}); // on absorbe toute erreur client (RST, etc.) pour éviter de propager
+
+      let attempt = 0;
+
+      function tryUpstream() {
+        if (client.destroyed) return; // client a lâché, on arrête
+        attempt++;
+        let settled = false;
+        const upstream = net.connect({ port: up.port, host: up.host, family: 4 }, () => {
+          upstream.write(`CONNECT ${req.url} HTTP/1.1\r\nHost: ${req.url}\r\nProxy-Authorization: ${authHeader}\r\n\r\n`);
+        });
+        sockets.add(upstream);
+        upstream.on('close', () => sockets.delete(upstream));
+        upstream.setTimeout(UPSTREAM_TIMEOUT);
+        upstream.on('timeout', () => { upstream.destroy(new Error('timeout')); });
+
+        let buf = Buffer.alloc(0);
+        const onData = (d) => {
+          buf = Buffer.concat([buf, d]);
+          const idx = buf.indexOf('\r\n\r\n');
+          if (idx === -1) return;
+          upstream.removeListener('data', onData);
+          upstream.setTimeout(0); // désactive timeout une fois le tunnel établi
+          settled = true;
+          const status = (buf.slice(0, idx).toString().split(' ')[1]) || '502';
+          if (status !== '200') {
+            // 407 (auth) ou 503 côté upstream : pas la peine de retry, on renvoie et on ferme
+            try { client.end(`HTTP/1.1 ${status} Proxy Error\r\n\r\n`); } catch {}
+            upstream.destroy();
+            return;
+          }
+          try { client.write('HTTP/1.1 200 Connection Established\r\n\r\n'); } catch { upstream.destroy(); return; }
+          const rest = buf.slice(idx + 4);
+          if (rest.length) { try { client.write(rest); } catch {} }
+          if (head && head.length) { try { upstream.write(head); } catch {} }
+          upstream.pipe(client);
+          client.pipe(upstream);
+          upstream.on('error', () => client.destroy());
+        };
+        upstream.on('data', onData);
+        upstream.on('error', (err) => {
+          if (settled) return; // erreur après tunnel établi : rien à faire (déjà en pipe)
+          sockets.delete(upstream);
+          try { upstream.destroy(); } catch {}
+          if (attempt < RETRY_MAX && !client.destroyed) {
+            setTimeout(tryUpstream, RETRY_DELAY * attempt);
+          } else {
+            try { client.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'); } catch {}
+          }
+        });
+      }
+
+      tryUpstream();
     });
 
-    server.on('error', reject);
+    // Pour que des erreurs de server ne tuent pas le process après resolve
+    server.on('error', (e) => { if (!server.listening) reject(e); });
+    // HTTP keep-alive long : évite que Node ferme des sockets client prématurément
+    server.keepAliveTimeout = 60000;
+    server.headersTimeout = 65000;
+
     server.listen(0, '127.0.0.1', () => {
       resolve({
         port: server.address().port,
-        stop: () => { for (const s of sockets) s.destroy(); server.close(); },
+        stop: () => { for (const s of sockets) { try { s.destroy(); } catch {} } try { server.close(); } catch {} },
       });
     });
   });
