@@ -483,11 +483,11 @@ async function openProfile(id, { force = false, url = null, headless = false, no
     extra.push('--proxy-bypass-list=<-loopback>');
     extra.push('--force-webrtc-ip-handling-policy=disable_non_proxied_udp');
     // 19/12 (Raphaël, fuite IPv6 Orange visible sur iphey.com même avec proxy) : verrous anti-contournement.
-    // QUIC (UDP) et DNS-over-HTTPS peuvent ouvrir des connexions directes IPv6 qui court-circuitent le proxy HTTP ;
-    // background networking (prefetch, update, metrics) aussi. On ferme ces portes quand un proxy est configuré.
+    // QUIC (UDP) et DNS-over-HTTPS peuvent ouvrir des connexions directes IPv6 qui court-circuitent le proxy HTTP.
+    // 23/12 : --disable-background-networking RETIRÉ car cause des crashes aléatoires de Brave sur certains sites
+    // (orange.fr, carrefour.fr). Les proxies IPv4-only (IPRoyal) ne risquent pas de fuite IPv6, ce flag est superflu.
     extra.push('--disable-quic');
     extra.push('--dns-prefetch-disable');
-    extra.push('--disable-background-networking');
     disableFeaturesProxy.push('DnsOverHttps', 'DnsOverHttpsUpgrade', 'AsyncDns');
   }
 
@@ -746,9 +746,9 @@ async function onProfileGone(id) {
   log(`${pcode(p)} ${p.name} : Brave a planté`, 'error');
   if (!p.keepAlive) { notify('Profil planté', `${pcode(p)} ${p.name} s’est fermé de façon inattendue.`); return; }
   const recent = (crashLog.get(id) || []).filter((t) => Date.now() - t < 15 * 60e3);
-  if (recent.length >= 3) {
-    log(`${pcode(p)} : 3 plantages en 15 min — relance automatique suspendue`, 'error');
-    notify('Relance suspendue', `${pcode(p)} ${p.name} a planté 3 fois en 15 minutes.`);
+  if (recent.length >= 5) {
+    log(`${pcode(p)} : 5 plantages en 15 min — relance automatique suspendue`, 'error');
+    notify('Relance suspendue', `${pcode(p)} ${p.name} a planté 5 fois en 15 minutes.`);
     return;
   }
   crashLog.set(id, [...recent, Date.now()]);

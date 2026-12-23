@@ -158,9 +158,9 @@ function startHttpRelay(up) {
   return new Promise((resolve, reject) => {
     const authHeader = 'Basic ' + Buffer.from(`${up.user}:${up.pass}`).toString('base64');
     const sockets = new Set();
-    const RETRY_MAX = 3;         // nombre de tentatives upstream par CONNECT
-    const RETRY_DELAY = 400;     // ms entre tentatives
-    const UPSTREAM_TIMEOUT = 20000; // 20s pour établir une session CONNECT avec IPRoyal
+    const RETRY_MAX = 5;         // 23/12 : 5 tentatives au lieu de 3 (IPRoyal a parfois des hiccups de >5s)
+    const RETRY_DELAY = 600;     // ms entre tentatives (exponentiel : 600, 1200, 1800, 2400)
+    const UPSTREAM_TIMEOUT = 25000; // 25s pour établir une session CONNECT avec IPRoyal
 
     const server = http.createServer((req, res) => {
       const r = http.request({
