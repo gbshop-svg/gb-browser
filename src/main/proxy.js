@@ -124,22 +124,28 @@ async function startRelay(up) {
   return supervise(raw, up);
 }
 
-// Superviseur : surveille que le relais répond, et le recrée sur le même port s'il tombe.
-// Brave garde sa config proxy pointant sur 127.0.0.1:<port> donc il voit rien.
+// Superviseur : surveille que le relais LOCAL est encore à l'écoute sur le port, et le recrée s'il tombe.
+// 23/12 (v2) : health check = simple TCP connect au port local (PAS de requête HTTP qui traverserait l'upstream).
+// Un hiccup 4G/5G du proxy mobile ne doit JAMAIS déclencher un restart (sinon Brave voit ERR_PROXY_CONNECTION_FAILED pendant 0.5-2s).
+// Tolérance : 3 fails consécutifs avant restart.
 function supervise(initial, up) {
   let current = initial;
   let stopped = false;
   const port = initial.port;
   let restartInFlight = null;
+  let consecutiveFails = 0;
 
-  const healthCheck = async () => new Promise((resolve) => {
-    const req = http.request({ host: '127.0.0.1', port, method: 'GET', path: 'http://127.0.0.1/healthcheck', timeout: 3000 }, (res) => {
-      res.resume();
-      resolve(true);
-    });
-    req.on('error', () => resolve(false));
-    req.on('timeout', () => { req.destroy(); resolve(false); });
-    req.end();
+  // Health check "léger" : on se connecte juste au port local en TCP et on ferme tout de suite.
+  // Si le port est fermé => le serveur HTTP local a vraiment crash => on restart.
+  // Si le port est ouvert => tout va bien, même si upstream est lent.
+  const healthCheck = () => new Promise((resolve) => {
+    const sock = net.connect({ port, host: '127.0.0.1' });
+    let done = false;
+    const finish = (ok) => { if (done) return; done = true; try { sock.destroy(); } catch {}; resolve(ok); };
+    sock.setTimeout(2000);
+    sock.on('connect', () => finish(true));
+    sock.on('error', () => finish(false));
+    sock.on('timeout', () => finish(false));
   });
 
   async function restartSameport() {
@@ -164,12 +170,20 @@ function supervise(initial, up) {
     return ok;
   }
 
-  // Check toutes les 30s
+  // Check toutes les 60s, avec tolérance de 3 fails consécutifs
   const interval = setInterval(async () => {
     if (stopped) return;
     const ok = await healthCheck();
-    if (!ok) await restartSameport();
-  }, 30000);
+    if (ok) {
+      consecutiveFails = 0;
+    } else {
+      consecutiveFails++;
+      if (consecutiveFails >= 3) {
+        consecutiveFails = 0;
+        await restartSameport();
+      }
+    }
+  }, 60000);
 
   return {
     port,

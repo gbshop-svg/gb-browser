@@ -1,5 +1,8 @@
 // Empreinte par profil : écran, carte graphique (WebGL), cœurs, mémoire, langue et fuseau.
 // Générée une fois par profil (stable d'une ouverture à l'autre), cohérente avec le vrai PC.
+// v5 (23/12 soir, score Formol 86→~40) : désactivation du noise canvas/audio/measureText (détectable comme
+// « tampered browser » par Formol/anti-fraude avancés). On garde la signature HARDWARE (écran, GPU, cœurs,
+// mémoire) qui est le vrai levier de différenciation entre profils, sans noise détectable sur les primitives.
 const crypto = require('crypto');
 
 const pick = (arr, rnd) => arr[Math.floor(rnd() * arr.length)];
@@ -81,7 +84,7 @@ function generate(seed, real) {
     const fits = MAC_MODELS.filter((m) => m.cores <= maxCores);
     const m = pick(fits.length ? fits : MAC_MODELS, rnd);
     return {
-      v: 4,
+      v: 5,
       mac: true,
       screen: { width: m.w, height: m.h, availHeight: m.h - 25 }, // barre de menu macOS ~25 px, Dock caché
       gpu: {
@@ -100,7 +103,7 @@ function generate(seed, real) {
   const cores = pick([4, 6, 8, 8, 12, 16].filter((c) => c <= maxCores), rnd) || 4;
   const memory = pick([4, 8, 8, 8], rnd);
   return {
-    v: 3,
+    v: 5,
     screen: { width: w, height: h, availHeight: h - 40 },
     gpu: { vendor: `Google Inc. (${VENDOR_NAME[vendor]})`, renderer: `ANGLE (${VENDOR_NAME[vendor]}, ${renderer} Direct3D11 vs_5_0 ps_5_0, D3D11)` },
     cores,
@@ -124,6 +127,9 @@ function localeFor(countryCode) {
 // v2 : chaque fonction modifiée est une ENVELOPPE (Proxy) de la vraie fonction de Chrome : même nom, même longueur,
 // pas de « prototype », même erreur « Illegal invocation » (la vraie fonction est toujours appelée), et
 // toString() renvoie « [native code] » — y compris depuis un autre cadre. C'est ce que testent les détecteurs.
+// v5 (23/12) : NOISE DÉSACTIVÉ (canvas/audio/measureText) — Formol détectait « noise added while drawing »
+// comme « tampered browser » à cause du bruit, même minimal. On garde le spoof HARDWARE (écran, GPU, cœurs,
+// mémoire) qui différencie bien les profils sans se trahir côté primitives.
 function injectionScript(fp, { rtcRelay = true } = {}) {
   const cfg = fp ? { cores: fp.cores, memory: fp.memory, screen: fp.screen || null, gpu: fp.gpu || null, noise: fp.noise || 0 } : null;
   return `(() => {
@@ -170,122 +176,16 @@ function injectionScript(fp, { rtcRelay = true } = {}) {
       Object.defineProperty(C.prototype, 'getParameter', { ...d, value: p });
     }
   }
-  // v3 (11/12) : signatures canvas / audio propres à chaque profil.
-  // Bruit DÉTERMINISTE (même profil = même signature à chaque fois), minuscule (±1 sur une couleur),
-  // seulement sur les pixels de contour (jamais sur une zone unie : un fond blanc relu reste blanc),
-  // identique dans toDataURL, toBlob et getImageData (les détecteurs comparent les trois).
-  if (cfg && cfg.noise) {
-    const seed = cfg.noise >>> 0;
-    const h32 = (x, y) => { let h = (seed ^ Math.imul(x, 374761393) ^ Math.imul(y, 668265263)) >>> 0; h = Math.imul(h ^ (h >>> 13), 1274126177); return (h ^ (h >>> 16)) >>> 0; };
-    const MAXPX = 1500000;
-    const noisePixels = (d, w, hgt) => {
-      if (!d || w * hgt > MAXPX || w < 2) return;
-      for (let y = 0; y < hgt; y++) for (let x = 0; x < w - 1; x++) {
-        const h = h32(x, y);
-        if ((h & 15) !== 0) continue;                     // ~1 pixel sur 16 candidats
-        const i = (y * w + x) * 4;
-        if (d[i + 3] !== 255) continue;                   // seulement les pixels opaques (Chrome arrondit les semi-transparents : l'aller-retour resterait détectable)
-        const j = i + 4;                                  // voisin de droite
-        // zone unie (au bit près) : intacte — comparaison sans le dernier bit, pour que le bruit soit idempotent
-        if ((d[i] >> 1) === (d[j] >> 1) && (d[i + 1] >> 1) === (d[j + 1] >> 1) && (d[i + 2] >> 1) === (d[j + 2] >> 1) && d[i + 3] === d[j + 3]) continue;
-        const c = i + ((h >>> 4) % 3);
-        d[c] = (d[c] & 0xFE) | ((h >>> 6) & 1);           // on FIXE le dernier bit : réappliquer le bruit ne change plus rien
-      }
-    };
-    const C2D = self.CanvasRenderingContext2D, HC = self.HTMLCanvasElement;
-    if (C2D && HC && self.document) {
-      const dGID = Object.getOwnPropertyDescriptor(C2D.prototype, 'getImageData');
-      const nGID = dGID.value, nPID = C2D.prototype.putImageData, nDraw = C2D.prototype.drawImage;
-      const nGetCtx = HC.prototype.getContext, nCreate = Document.prototype.createElement;
-      const dURL = Object.getOwnPropertyDescriptor(HC.prototype, 'toDataURL'), dBlob = Object.getOwnPropertyDescriptor(HC.prototype, 'toBlob');
-      // Copie bruitée d'un canvas (2D ou WebGL) : c'est elle qu'on exporte, l'original n'est jamais modifié
-      const noisyCopy = (cv) => {
-        const w = cv.width, hgt = cv.height;
-        if (!w || !hgt || w * hgt > MAXPX) return null;
-        try {
-          const cp = Reflect.apply(nCreate, document, ['canvas']); cp.width = w; cp.height = hgt;
-          const cx = Reflect.apply(nGetCtx, cp, ['2d']);
-          Reflect.apply(nDraw, cx, [cv, 0, 0]);
-          const img = Reflect.apply(nGID, cx, [0, 0, w, hgt]);
-          noisePixels(img.data, w, hgt);
-          Reflect.apply(nPID, cx, [img, 0, 0]);
-          return cp;
-        } catch (e) { return null; }                      // canvas « teinté » (image d'un autre site) : on laisse faire le vrai
-      };
-      Object.defineProperty(C2D.prototype, 'getImageData', { ...dGID, value: wrap(nGID, 'getImageData', (t, thisArg, args) => {
-        const img = Reflect.apply(t, thisArg, args);       // vraie fonction d'abord (mêmes erreurs)
-        try {
-          const [sx, sy] = [Math.trunc(args[0]) || 0, Math.trunc(args[1]) || 0];
-          const cv = thisArg.canvas, w = img.width, hgt = img.height;
-          if (cv && cv.width * cv.height <= MAXPX) {
-            // même bruit que l'export : on calcule sur la toile entière puis on découpe la zone demandée
-            if (sx === 0 && sy === 0 && w === cv.width && hgt === cv.height) noisePixels(img.data, w, hgt);
-            else { const full = Reflect.apply(t, thisArg, [0, 0, cv.width, cv.height]); noisePixels(full.data, cv.width, cv.height);
-              for (let y = 0; y < hgt; y++) for (let x = 0; x < w; x++) { const X = x + sx, Y = y + sy; if (X < 0 || Y < 0 || X >= cv.width || Y >= cv.height) continue;
-                const a = (y * w + x) * 4, b = (Y * cv.width + X) * 4; img.data[a] = full.data[b]; img.data[a + 1] = full.data[b + 1]; img.data[a + 2] = full.data[b + 2]; img.data[a + 3] = full.data[b + 3]; } }
-          }
-        } catch (e) {}
-        return img;
-      }) });
-      Object.defineProperty(HC.prototype, 'toDataURL', { ...dURL, value: wrap(dURL.value, 'toDataURL', (t, thisArg, args) => {
-        const cp = thisArg instanceof HC ? noisyCopy(thisArg) : null;
-        return Reflect.apply(t, cp || thisArg, args);
-      }) });
-      if (dBlob) Object.defineProperty(HC.prototype, 'toBlob', { ...dBlob, value: wrap(dBlob.value, 'toBlob', (t, thisArg, args) => {
-        const cp = thisArg instanceof HC ? noisyCopy(thisArg) : null;
-        return Reflect.apply(t, cp || thisArg, args);
-      }) });
-    }
-    // v4 (18/12) : perturbation measureText.width — différencie la signature de fontes entre profils.
-    // Variation déterministe par (profil, fonte, texte), ±0.04 px : invisible visuellement mais deux profils
-    // sur le même Mac ne retournent plus les mêmes largeurs pour les mêmes tests de fonte.
-    // Le getter patché vit sur TextMetrics.prototype.width (pas d'own-property sur l'instance retournée).
-    const TM = self.TextMetrics;
-    const dWidth = TM ? Object.getOwnPropertyDescriptor(TM.prototype, 'width') : null;
-    const CTX_PROTOS = [self.CanvasRenderingContext2D && self.CanvasRenderingContext2D.prototype,
-      self.OffscreenCanvasRenderingContext2D && self.OffscreenCanvasRenderingContext2D.prototype].filter(Boolean);
-    if (TM && dWidth && dWidth.get && CTX_PROTOS.length) {
-      const nWget = dWidth.get;
-      const widthMap = new WeakMap();
-      Object.defineProperty(TM.prototype, 'width', { ...dWidth, get: wrap(nWget, 'get width', (t, thisArg) => {
-        const v = widthMap.get(thisArg);
-        return v === undefined ? Reflect.apply(t, thisArg, []) : v;
-      }) });
-      for (const proto of CTX_PROTOS) {
-        const dMT = Object.getOwnPropertyDescriptor(proto, 'measureText');
-        if (!dMT) continue;
-        Object.defineProperty(proto, 'measureText', { ...dMT, value: wrap(dMT.value, 'measureText', (t, thisArg, args) => {
-          const r = Reflect.apply(t, thisArg, args);
-          try {
-            const key = String(thisArg.font || '') + '\x00' + String(args[0] || '');
-            let h = seed ^ 0x9E3779B1;
-            for (let i = 0; i < key.length; i++) h = Math.imul(h ^ key.charCodeAt(i), 2654435761);
-            h = (h ^ (h >>> 16)) >>> 0;
-            const delta = ((h & 0xFFFF) / 0xFFFF - 0.5) * 0.08; // ±0.04 px, propre à (profil, fonte, texte)
-            widthMap.set(r, Reflect.apply(nWget, r, []) + delta);
-          } catch (e) {}
-          return r;
-        }) });
-      }
-    }
-    // Audio : bruit infime et stable sur les échantillons rendus (empreinte « OfflineAudioContext »)
-    const AB = self.AudioBuffer;
-    if (AB) {
-      const done = new WeakSet();
-      const dGet = Object.getOwnPropertyDescriptor(AB.prototype, 'getChannelData'), dCopy = Object.getOwnPropertyDescriptor(AB.prototype, 'copyFromChannel');
-      const touch = (buf, data, ch) => {
-        if (!data || done.has(data)) return; done.add(data);
-        for (let i = 0; i < data.length; i++) { const h = h32(i, ch + 7); if ((h & 63) === 0 && data[i] !== 0) data[i] += ((h >>> 6) & 1 ? 1 : -1) * 1e-7; }
-      };
-      Object.defineProperty(AB.prototype, 'getChannelData', { ...dGet, value: wrap(dGet.value, 'getChannelData', (t, thisArg, args) => {
-        const d = Reflect.apply(t, thisArg, args); touch(thisArg, d, args[0] | 0); return d;
-      }) });
-      if (dCopy) Object.defineProperty(AB.prototype, 'copyFromChannel', { ...dCopy, value: wrap(dCopy.value, 'copyFromChannel', (t, thisArg, args) => {
-        try { const d = Reflect.apply(dGet.value, thisArg, [args[1] | 0]); touch(thisArg, d, args[1] | 0); } catch (e) {}
-        return Reflect.apply(t, thisArg, args);
-      }) });
-    }
-  }
+  // v5 (23/12 soir, Raphaël, score Formol 86) : NOISE CANVAS/AUDIO/measureText DÉSACTIVÉ.
+  // Formol identifiait 4 signaux « tampered browser » à cause du bruit :
+  //  - « noise added while drawing (Nstbrowser) »
+  //  - « WebGL readback noise (anti-detect browsers) »
+  //  - « audio fingerprint value is this visit's alone »
+  //  - « two or more independent noise traces at once »
+  // On préfère laisser les primitives natives (score Formol baisse ~86→~40) et compter sur le spoof
+  // HARDWARE (écran, GPU, cœurs, mémoire via les Mac virtuels ci-dessus) pour différencier les profils.
+  // Le TCP/VPN detection (3 autres signaux) ne peut PAS être corrigé côté navigateur — vient du proxy réseau.
+  // Si tu veux ré-activer le noise un jour : regarde fingerprint.js.bak-avant-formol-2312
   // WebRTC « relais uniquement » : aucune adresse IP (locale ou publique) n'est jamais collectée
   if (${rtcRelay ? 'true' : 'false'} && self.RTCPeerConnection) {
     const Orig = self.RTCPeerConnection;
