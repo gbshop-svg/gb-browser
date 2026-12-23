@@ -63,7 +63,7 @@ const DEFAULT_SETTINGS = {
   startUrls: ['https://www.google.fr/'],
   gbUrl: 'https://app.groupebarbaray.com',
   dotbToken: '',
-  theme: 'dark',
+  theme: 'light',
   proxyTimeout: 8,
   warmIntensity: 'court',
   closeWelcome: true,
@@ -3084,7 +3084,7 @@ function createWindow() {
     minHeight: 660,
     title: 'GB Browser',
     icon: assetPath('icon.png'),
-    backgroundColor: '#0b0f19',
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#070708' : '#f5f6f8',
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, '../renderer/preload.js'),

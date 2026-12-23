@@ -187,7 +187,7 @@ function pageSync() {
           <div class="card-body">${renderAvailableCard()}</div>
         </div>
         <div class="card">
-          <div class="card-head"><div class="hi" style="color:#a855f7;background:rgba(168,85,247,.12)">${ic('upload')}</div>
+          <div class="card-head"><div class="hi" style="color:#64748b;background:rgba(100,116,139,.14)">${ic('upload')}</div>
             <div><h3>Transfert complet (session active)</h3><div class="hs">Google et Vinted déjà connectés après transfert. Chiffré bout-en-bout.</div></div></div>
           <div class="card-body">${renderHandoffCard()}</div>
         </div>
@@ -284,8 +284,8 @@ async function batchTransferProfiles(profileIds, targetLabel, targetPubkey, firs
   const body = `<p>Envoi de <b>${total}</b> profil(s) vers <b>${esc(targetLabel)}</b> en ${bundleWord}.</p>
     <p class="hint">${esc(targetLabel)} aura <b>${acceptWord}</b> demande(s) à accepter.</p>
     <div style="margin-top:12px">
-      <div style="height:8px;background:rgba(255,255,255,.1);border-radius:4px;overflow:hidden">
-        <div id="gb-batch-bar" style="height:100%;background:linear-gradient(90deg,#60a5fa,#8b5cf6);width:0%;transition:width .3s"></div>
+      <div style="height:8px;background:var(--border);border-radius:4px;overflow:hidden">
+        <div id="gb-batch-bar" style="height:100%;background:var(--accent);width:0%;transition:width .3s"></div>
       </div>
       <p class="hint" id="gb-batch-status" style="margin-top:8px">Préparation…</p>
     </div>

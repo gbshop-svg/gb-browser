@@ -301,10 +301,10 @@ function pageProfiles() {
   <div class="page-body">
     <div class="card strip">${strip}<span class="right" data-go="dotb">Réglages ›</span></div>
     <div class="card stats">
-      ${stat('users', '#6366f1', ps.length, 'Profils au total')}
+      ${stat('users', '#64748b', ps.length, 'Profils au total')}
       ${stat('monitor', '#06b6d4', openN, 'Ouverts maintenant')}
       ${stat('check', '#22c55e', ps.filter((p) => p.status === 'ready').length, 'Prêts (Ready)')}
-      ${stat('globe', '#a855f7', ps.filter((p) => p.px).length, 'Proxies configurés', `<small> · ${ps.filter((p) => p.proxyTest && p.proxyTest.ok).length} OK</small>`)}
+      ${stat('globe', '#64748b', ps.filter((p) => p.px).length, 'Proxies configurés', `<small> · ${ps.filter((p) => p.proxyTest && p.proxyTest.ok).length} OK</small>`)}
       ${stat('bolt', '#f59e0b', `${linked}/${ps.length}`, 'Liés à DotB')}
     </div>
     <div class="card table-card" style="flex:1;min-height:300px">
@@ -529,7 +529,7 @@ function pageHealthTech(tabs) {
       ${stat('check', '#22c55e', ps.filter((p) => p.vinted && p.vinted.logged).length, 'Vinted connectés')}
       ${stat('bolt', '#f59e0b', accs.filter(accOnline).length, 'DotB en ligne')}
       ${stat('alert', '#ef4444', issues.length, 'Profils à problème')}
-      ${stat('cpu', '#a855f7', ram.total ? fmtGo(usedByProfiles) : '—', ram.total ? `RAM des profils · ${fmtGo(ram.total - ram.free)} / ${fmtGo(ram.total)} utilisés` : 'RAM des profils')}
+      ${stat('cpu', '#64748b', ram.total ? fmtGo(usedByProfiles) : '—', ram.total ? `RAM des profils · ${fmtGo(ram.total - ram.free)} / ${fmtGo(ram.total)} utilisés` : 'RAM des profils')}
     </div>
     <div class="card table-card" style="flex:1;min-height:300px">
       <div class="table-scroll">
@@ -722,7 +722,7 @@ function activityBody() {
   return `
     <div class="overview" style="border-bottom:1px solid var(--border)">
       ${stat('bolt', '#f59e0b', totals.auto, 'Messages auto (24 h)')}
-      ${stat('pulse', '#a855f7', totals.offers, 'Offres envoyées (24 h)')}
+      ${stat('pulse', '#64748b', totals.offers, 'Offres envoyées (24 h)')}
       ${stat('info', '#3b82f6', ov && ov.counts ? ov.counts.unread_total : '—', 'Notifications non lues')}
       ${stat('check', '#22c55e', evAll['publish.succeeded'] != null ? `${evAll['publish.succeeded'] || 0}<small> · ${evAll['publish.failed'] || 0} échec(s)</small>` : '—', 'Publications (7 j)')}
     </div>
