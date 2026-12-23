@@ -118,9 +118,169 @@ function tunnel(up, host, port) {
 }
 
 // Relais local sans auth -> proxy distant avec auth (Chromium ne gère pas user:pass en ligne de commande)
-function startRelay(up) {
-  if (up.scheme === 'socks5') return startSocksRelay(up);
-  return startHttpRelay(up);
+// 23/12 : enrobé d'un superviseur avec health check + auto-restart silencieux sur le même port
+async function startRelay(up) {
+  const raw = up.scheme === 'socks5' ? await startSocksRelay(up) : await startHttpRelay(up);
+  return supervise(raw, up);
+}
+
+// Superviseur : surveille que le relais répond, et le recrée sur le même port s'il tombe.
+// Brave garde sa config proxy pointant sur 127.0.0.1:<port> donc il voit rien.
+function supervise(initial, up) {
+  let current = initial;
+  let stopped = false;
+  const port = initial.port;
+  let restartInFlight = null;
+
+  const healthCheck = async () => new Promise((resolve) => {
+    const req = http.request({ host: '127.0.0.1', port, method: 'GET', path: 'http://127.0.0.1/healthcheck', timeout: 3000 }, (res) => {
+      res.resume();
+      resolve(true);
+    });
+    req.on('error', () => resolve(false));
+    req.on('timeout', () => { req.destroy(); resolve(false); });
+    req.end();
+  });
+
+  async function restartSameport() {
+    if (stopped) return;
+    if (restartInFlight) return restartInFlight;
+    restartInFlight = (async () => {
+      try { current.stop(); } catch {}
+      // Attendre que le port soit libéré (TIME_WAIT peut le bloquer 1-2s)
+      for (let i = 0; i < 20 && !stopped; i++) {
+        try {
+          const fresh = await (up.scheme === 'socks5' ? startSocksRelayOnPort(up, port) : startHttpRelayOnPort(up, port));
+          current = fresh;
+          return true;
+        } catch (e) {
+          await new Promise((r) => setTimeout(r, 500));
+        }
+      }
+      return false;
+    })();
+    const ok = await restartInFlight;
+    restartInFlight = null;
+    return ok;
+  }
+
+  // Check toutes les 30s
+  const interval = setInterval(async () => {
+    if (stopped) return;
+    const ok = await healthCheck();
+    if (!ok) await restartSameport();
+  }, 30000);
+
+  return {
+    port,
+    stop: () => {
+      stopped = true;
+      clearInterval(interval);
+      try { current.stop(); } catch {}
+    },
+  };
+}
+
+// Versions "listenOnPort" : identiques à startHttpRelay/startSocksRelay mais sur port fixe
+function startHttpRelayOnPort(up, port) {
+  return new Promise((resolve, reject) => {
+    const authHeader = 'Basic ' + Buffer.from(`${up.user}:${up.pass}`).toString('base64');
+    const sockets = new Set();
+    const RETRY_MAX = 5, RETRY_DELAY = 600, UPSTREAM_TIMEOUT = 25000;
+
+    const server = http.createServer((req, res) => {
+      const r = http.request({
+        host: up.host, port: up.port, method: req.method, path: req.url,
+        headers: { ...req.headers, 'proxy-authorization': authHeader },
+      }, (pr) => { res.writeHead(pr.statusCode || 502, pr.headers); pr.pipe(res); });
+      r.on('error', () => { try { res.writeHead(502); res.end(); } catch {} });
+      req.pipe(r);
+    });
+
+    server.on('connect', (req, client, head) => {
+      sockets.add(client);
+      client.on('close', () => sockets.delete(client));
+      client.on('error', () => {});
+      let attempt = 0;
+      function tryUpstream() {
+        if (client.destroyed) return;
+        attempt++;
+        let settled = false;
+        const upstream = net.connect({ port: up.port, host: up.host, family: 4 }, () => {
+          upstream.write(`CONNECT ${req.url} HTTP/1.1\r\nHost: ${req.url}\r\nProxy-Authorization: ${authHeader}\r\n\r\n`);
+        });
+        sockets.add(upstream);
+        upstream.on('close', () => sockets.delete(upstream));
+        upstream.setTimeout(UPSTREAM_TIMEOUT);
+        upstream.on('timeout', () => upstream.destroy(new Error('timeout')));
+        let buf = Buffer.alloc(0);
+        const onData = (d) => {
+          buf = Buffer.concat([buf, d]);
+          const idx = buf.indexOf('\r\n\r\n');
+          if (idx === -1) return;
+          upstream.removeListener('data', onData);
+          upstream.setTimeout(0);
+          settled = true;
+          const status = (buf.slice(0, idx).toString().split(' ')[1]) || '502';
+          if (status !== '200') { try { client.end(`HTTP/1.1 ${status} Proxy Error\r\n\r\n`); } catch {}; upstream.destroy(); return; }
+          try { client.write('HTTP/1.1 200 Connection Established\r\n\r\n'); } catch { upstream.destroy(); return; }
+          const rest = buf.slice(idx + 4);
+          if (rest.length) { try { client.write(rest); } catch {} }
+          if (head && head.length) { try { upstream.write(head); } catch {} }
+          upstream.pipe(client); client.pipe(upstream);
+          upstream.on('error', () => client.destroy());
+        };
+        upstream.on('data', onData);
+        upstream.on('error', () => {
+          if (settled) return;
+          sockets.delete(upstream);
+          try { upstream.destroy(); } catch {}
+          if (attempt < RETRY_MAX && !client.destroyed) setTimeout(tryUpstream, RETRY_DELAY * attempt);
+          else { try { client.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'); } catch {} }
+        });
+      }
+      tryUpstream();
+    });
+
+    server.on('error', (e) => { if (!server.listening) reject(e); });
+    server.keepAliveTimeout = 60000;
+    server.headersTimeout = 65000;
+
+    server.listen(port, '127.0.0.1', () => {
+      resolve({ port: server.address().port, stop: () => { for (const s of sockets) { try { s.destroy(); } catch {} } try { server.close(); } catch {} } });
+    });
+  });
+}
+
+function startSocksRelayOnPort(up, port) {
+  return new Promise((resolve, reject) => {
+    const sockets = new Set();
+    const track = (s) => { sockets.add(s); s.on('close', () => sockets.delete(s)); s.on('error', () => {}); };
+    const server = http.createServer((req, res) => {
+      let u;
+      try { u = new URL(req.url); } catch { res.writeHead(400); return res.end(); }
+      const r = http.request({
+        host: u.hostname, port: u.port || 80, method: req.method, path: u.pathname + u.search, headers: req.headers,
+        createConnection: (opts, cb) => { tunnel(up, u.hostname, +(u.port || 80)).then((s) => { track(s); cb(null, s); }, (e) => cb(e)); },
+      }, (pr) => { res.writeHead(pr.statusCode || 502, pr.headers); pr.pipe(res); });
+      r.on('error', () => { try { res.writeHead(502); res.end(); } catch {} });
+      req.pipe(r);
+    });
+    server.on('connect', (req, client, head) => {
+      track(client);
+      const [host, p] = req.url.split(':');
+      tunnel(up, host, +p || 443).then((upstream) => {
+        track(upstream);
+        try { client.write('HTTP/1.1 200 Connection Established\r\n\r\n'); } catch { upstream.destroy(); return; }
+        if (head && head.length) { try { upstream.write(head); } catch {} }
+        upstream.pipe(client); client.pipe(upstream);
+      }, () => { try { client.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'); } catch {} });
+    });
+    server.on('error', (e) => { if (!server.listening) reject(e); });
+    server.listen(port, '127.0.0.1', () => {
+      resolve({ port: server.address().port, stop: () => { for (const s of sockets) { try { s.destroy(); } catch {} } try { server.close(); } catch {} } });
+    });
+  });
 }
 
 function startSocksRelay(up) {
