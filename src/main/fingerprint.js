@@ -158,6 +158,11 @@ function injectionScript(fp, { rtcRelay = true } = {}) {
     const navProto = (self.Navigator || self.WorkerNavigator || {}).prototype;
     getter(navProto, 'hardwareConcurrency', cfg.cores);
     getter(navProto, 'deviceMemory', cfg.memory);
+    // v6 ROLLBACK (24/12 01:02) : retrait des wraps CPU/RAM testé → score 65 (pire).
+    // Cause : incohérence entre GPU spoofé (Apple M3 = 8 cores typique) et vrai CPU (10 cores +
+    // 16 GB) → Formol flag « Virtual machine likely » (CPU incohérent avec GPU).
+    // Conclusion : les wraps CPU/RAM maintiennent la COHÉRENCE avec le chip GPU annoncé.
+    // Il faut les garder, et demain faire du FAKE NATIVE sur tous les wraps au lieu de Proxy.
     if (cfg.screen && self.Screen) {
       const sp = Screen.prototype;
       getter(sp, 'width', cfg.screen.width); getter(sp, 'height', cfg.screen.height);
