@@ -315,6 +315,10 @@ function buildArgs(p, extra = [], { disableFeatures = [], locale } = {}) {
     '--disable-background-timer-throttling=false',
   ].filter((a) => !a.endsWith('=false')) : [];
   if (store.settings.ecoRam !== false) feats.push('Translate', 'MediaRouter', 'OptimizationHints', 'OptimizationGuideModelDownloading', 'AutofillServerCommunication');
+  // v7 (27/12 23h50) : désactive l'émission des Client Hints HTTP headers (Sec-CH-UA...)
+  // Brave envoyait "Sec-CH-UA: Brave;v=159" à chaque requête → fingerprint-scan.com Bot Score 100/100.
+  // On fusionne avec les autres disable-features via feats pour éviter d'avoir plusieurs --disable-features.
+  feats.push('UserAgentClientHint', 'UserAgentClientHintFullVersionList', 'UserAgentClientHintsGREASEUpdate');
   return [
     `--user-data-dir=${udir(p)}`,
     `--remote-debugging-port=${portOf(p)}`,
@@ -354,10 +358,16 @@ async function realHardware() {
   return realHw;
 }
 async function ensureFingerprint(p) {
-  if (p.fp && (p.fp.v === 3 || p.fp.v === 4)) return p.fp; // v3/v4 (11/12 → 18/12) : signature canvas/audio + « Mac virtuel » par profil ; v3 existantes gardées telles quelles, nouveaux profils en v4
+  // v7 (27/12 23h50, Raphaël, Bot Score 100/100 sur fingerprint-scan.com) : migration forcée de
+  // TOUS les profils v3/v4/v5/v6 vers v7, car v6 laissait fuiter "Brave" via userAgentData.brands
+  // synchrone + headers Sec-CH-UA HTTP. Sans migration, les comptes existants garderaient leur
+  // ancien fingerprint vulnérable (seuls les NOUVEAUX profils bénéficieraient des fixes v7).
+  // Les profils v7+ restent stables, aucune régénération inutile.
+  if (p.fp && p.fp.v >= 7) return p.fp;
+  const oldV = p.fp && p.fp.v ? p.fp.v : 'absent';
   p.fp = FP.generate(p.id + ':' + p.createdAt, { ...(await realHardware()), platform: process.platform });
   save();
-  log(`${pcode(p)} : empreinte créée — ${p.fp.mac ? 'vrai Mac (écran et carte graphique réels)' : `écran ${p.fp.screen.width}×${p.fp.screen.height}`}, ${p.fp.cores} cœurs, ${p.fp.memory} Go${p.fp.gpu ? ', ' + (p.fp.gpu.renderer.replace(/^ANGLE \(|, D3D11\)$/g, '').split(',')[1] || '').trim() : ''}`);
+  log(`${pcode(p)} : empreinte créée (v${p.fp.v}, ancien v${oldV}) — ${p.fp.mac ? 'vrai Mac (écran et carte graphique réels)' : `écran ${p.fp.screen.width}×${p.fp.screen.height}`}, ${p.fp.cores} cœurs, ${p.fp.memory} Go${p.fp.gpu ? ', ' + (p.fp.gpu.renderer.replace(/^ANGLE \(|, D3D11\)$/g, '').split(',')[1] || '').trim() : ''}`);
   return p.fp;
 }
 

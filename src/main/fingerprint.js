@@ -7,6 +7,14 @@
 //  - "pineapple" (GPU: Brave) → navigator.brave n'était pas masqué → iphey voit le vrai moteur Brave
 //  - "leopard" (Architecture: x86 vs amd64) → userAgentData.getHighEntropyValues() exposait x86 sans bitness
 //  - "butterfly" (Hardware Concurrency: 15) → nombre impair impossible pour un vrai CPU
+// v7 (27/12 23h50, Raphaël, retest fingerprint-scan.com Bot Score 100/100 "Looks like a bot") :
+// v6 ne suffisait pas → Brave continue de fuiter via navigator.userAgentData.brands SYNCHRONE
+// ("Brave@159" visible) + headers HTTP "Sec-CH-UA: Brave;v=159" envoyés par Brave à chaque requête.
+// Fixes v7 :
+//  - Override userAgentData.brands + .toJSON() pour masquer "Brave" → "Google Chrome" en JS sync
+//  - Nouveau getUserAgentClientHintArgs() exporté → index.js ajoute --disable-features=UserAgentClientHint
+//    aux args Brave, Brave arrête d'envoyer les headers Sec-CH-UA Brave au serveur
+//  - platformVersion forcé à "15.0.0" (Win 11) au lieu de "12.0.0" bidon vu dans le rapport.
 // Fixes : masquage navigator.brave, override userAgentData cohérent, cores TOUJOURS pair, résolutions Windows élargies.
 const crypto = require('crypto');
 
@@ -129,7 +137,7 @@ function generate(seed, real) {
   const cores = coresPool.length ? pick(coresPool, rnd) : 4;
   const memory = pick([4, 8, 8, 8], rnd);
   return {
-    v: 6,
+    v: 7,
     screen: { width: w, height: h, availHeight: h - 40 },
     gpu: { vendor: `Google Inc. (${VENDOR_NAME[vendor]})`, renderer: `ANGLE (${VENDOR_NAME[vendor]}, ${renderer} Direct3D11 vs_5_0 ps_5_0, D3D11)` },
     cores,
@@ -140,6 +148,18 @@ function generate(seed, real) {
     uaArch: 'x86',
     uaBitness: '64',
   };
+}
+
+// v7 : args Chromium à ajouter au spawn de Brave pour qu'il n'envoie plus les headers Sec-CH-UA
+// révélant "Brave" au serveur (vu sur fingerprint-scan.com → Bot Score 100/100).
+// --disable-features=UserAgentClientHint désactive totalement les Client Hints HTTP headers
+// (Sec-CH-UA, Sec-CH-UA-Platform, Sec-CH-UA-Mobile, Sec-CH-UA-Full-Version-List, etc.).
+// Chrome considère ces headers "stable" depuis Chrome 95 mais la plupart des sites tombent
+// correctement back sur le header User-Agent classique quand ils sont absents.
+function getUserAgentClientHintArgs() {
+  return [
+    '--disable-features=UserAgentClientHint,UserAgentClientHintFullVersionList,UserAgentClientHintsGREASEUpdate',
+  ];
 }
 
 const LOCALES = {
@@ -238,18 +258,38 @@ function injectionScript(fp, { rtcRelay = true } = {}) {
     // v6 fix "leopard" : override navigator.userAgentData.getHighEntropyValues() pour renvoyer
     // architecture + bitness cohérents avec l'UA. iphey compare UA (Win64;x64) à userAgentData et
     // flag si bitness est absent ou si platform ne matche pas. On force Windows + x86 + 64-bit.
+    // v7 (retest fingerprint-scan.com Bot Score 100/100) : les SYNCHRONES brands[] et .toJSON()
+    // laissaient fuiter "Brave" → override complet. cfg.uaPlatform doit être set.
     try {
       const uad = self.navigator && self.navigator.userAgentData;
       if (uad && typeof uad.getHighEntropyValues === 'function' && cfg.uaPlatform) {
         const orig = uad.getHighEntropyValues.bind(uad);
+        // v7 : brands synchrones — remplace "Brave" par "Google Chrome" dans la liste brands[].
+        // On garde la même version Chrome (159 dans nos tests) mais on cache l'identité Brave.
+        // Format vrai Chrome : [{brand:"Not;A=Brand",v:"99"},{brand:"Google Chrome",v:"159"},{brand:"Chromium",v:"159"}]
+        const realBrands = Array.isArray(uad.brands) ? uad.brands : [];
+        const chromeVer = (realBrands.find(b => /chromium/i.test(b.brand || '')) || {}).version || '159';
+        const fakeBrands = [
+          { brand: 'Not;A=Brand', version: '99' },
+          { brand: 'Google Chrome', version: chromeVer },
+          { brand: 'Chromium', version: chromeVer },
+        ];
+        const fullVersionList = [
+          { brand: 'Not;A=Brand', version: '99.0.0.0' },
+          { brand: 'Google Chrome', version: chromeVer + '.0.0.0' },
+          { brand: 'Chromium', version: chromeVer + '.0.0.0' },
+        ];
         const overrides = {
           platform: cfg.uaPlatform,
           architecture: cfg.uaArch,
           bitness: cfg.uaBitness,
-          // platformVersion est Windows 11 par défaut (15.0.0 est la version NT que Chrome renvoie pour Win11)
+          // v7 : platformVersion "15.0.0" (vrai Win11 NT-UBR), "12.0.0" bidon visible dans le rapport.
           platformVersion: cfg.uaPlatform === 'Windows' ? '15.0.0' : (cfg.uaPlatform === 'macOS' ? '14.0.0' : ''),
           wow64: false,
           model: '',
+          brands: fakeBrands,
+          fullVersionList: fullVersionList,
+          uaFullVersion: chromeVer + '.0.0.0',
         };
         const wrapped = wrap(uad.getHighEntropyValues, 'getHighEntropyValues', async (t, thisArg, args) => {
           const real = await Reflect.apply(t, thisArg, args);
@@ -258,11 +298,23 @@ function injectionScript(fp, { rtcRelay = true } = {}) {
           for (const h of hints) {
             if (overrides[h] !== undefined) out[h] = overrides[h];
           }
+          // brands est TOUJOURS dans la réponse (pas besoin d'être demandé en hint)
+          out.brands = fakeBrands;
           return out;
         });
         Object.defineProperty(uad, 'getHighEntropyValues', { value: wrapped, writable: true, configurable: true });
-        // Override platform aussi sur l'instance synchrone
+        // v7 : override SYNCHRONE de brands et platform (lus sans appel async)
+        try { Object.defineProperty(uad, 'brands', { get: () => fakeBrands, configurable: true }); } catch {}
         try { Object.defineProperty(uad, 'platform', { get: () => cfg.uaPlatform, configurable: true }); } catch {}
+        try { Object.defineProperty(uad, 'mobile', { get: () => false, configurable: true }); } catch {}
+        // v7 : override toJSON() qui renvoie ce que JSON.stringify(uad) donne — fingerprint-scan.com
+        // utilise toJSON pour collecter userAgentData → sinon "Brave" revient visible.
+        try {
+          const fakeJSON = { brands: fakeBrands, mobile: false, platform: cfg.uaPlatform };
+          if (typeof uad.toJSON === 'function') {
+            Object.defineProperty(uad, 'toJSON', { value: wrap(uad.toJSON, 'toJSON', () => ({ ...fakeJSON })), writable: true, configurable: true });
+          }
+        } catch {}
       }
     } catch {}
   }
@@ -297,4 +349,4 @@ function injectionScript(fp, { rtcRelay = true } = {}) {
 // WebRTC seul (empreinte désactivée / profil Sourcing)
 function rtcScript() { return injectionScript(null, { rtcRelay: true }); }
 
-module.exports = { generate, injectionScript, rtcScript, localeFor, vendorFromId };
+module.exports = { generate, injectionScript, rtcScript, localeFor, vendorFromId, getUserAgentClientHintArgs };
