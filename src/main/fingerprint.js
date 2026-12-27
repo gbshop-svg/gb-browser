@@ -3,6 +3,11 @@
 // v5 (23/12 soir, score Formol 86→~40) : désactivation du noise canvas/audio/measureText (détectable comme
 // « tampered browser » par Formol/anti-fraude avancés). On garde la signature HARDWARE (écran, GPU, cœurs,
 // mémoire) qui est le vrai levier de différenciation entre profils, sans noise détectable sur les primitives.
+// v6 (27/12 soir, Raphaël, rapport iphey.com MX Score 50) : 3 inconsistances détectées sur le VPS Windows :
+//  - "pineapple" (GPU: Brave) → navigator.brave n'était pas masqué → iphey voit le vrai moteur Brave
+//  - "leopard" (Architecture: x86 vs amd64) → userAgentData.getHighEntropyValues() exposait x86 sans bitness
+//  - "butterfly" (Hardware Concurrency: 15) → nombre impair impossible pour un vrai CPU
+// Fixes : masquage navigator.brave, override userAgentData cohérent, cores TOUJOURS pair, résolutions Windows élargies.
 const crypto = require('crypto');
 
 const pick = (arr, rnd) => arr[Math.floor(rnd() * arr.length)];
@@ -36,7 +41,14 @@ const GPUS = {
 };
 const VENDOR_NAME = { intel: 'Intel', nvidia: 'NVIDIA', amd: 'AMD' };
 
-const SCREENS = [[1366, 768], [1440, 900], [1536, 864], [1600, 900], [1680, 1050], [1920, 1080], [1920, 1200], [2560, 1080], [2560, 1440]];
+// v6 : résolutions Windows élargies — 1280x800 (vu par iphey) trop petit pour un vrai Windows 11.
+// On priorise les résolutions desktop/laptop courantes : Full HD, QHD, WUXGA sont majoritaires en 2026.
+const SCREENS = [
+  [1366, 768], [1440, 900], [1536, 864], [1600, 900], [1680, 1050],
+  [1920, 1080], [1920, 1080], [1920, 1080], [1920, 1200],  // Full HD est le plus commun
+  [2560, 1080], [2560, 1440], [2560, 1440],  // QHD
+  [1920, 1200], [3440, 1440],  // Ultrawide moins fréquent
+];
 
 function vendorFromId(id) {
   if (id === 0x10de) return 'nvidia';
@@ -56,7 +68,7 @@ const MAC_MODELS = [
   { w: 1470, h: 956,  cores: 8,  chip: 'Apple M3' },     // MacBook Air 13" M3
   { w: 1680, h: 1050, cores: 8,  chip: 'Apple M3' },     // MacBook Air 15" M3
   { w: 1440, h: 900,  cores: 10, chip: 'Apple M2' },     // MacBook Pro 13" M2
-  { w: 1512, h: 982,  cores: 11, chip: 'Apple M3' },     // MacBook Pro 14" M3
+  { w: 1512, h: 982,  cores: 10, chip: 'Apple M3' },     // v6 fix : M3 base = 10 cores (était 11)
   { w: 1512, h: 982,  cores: 12, chip: 'Apple M3 Pro' }, // MacBook Pro 14" M3 Pro
   { w: 1512, h: 982,  cores: 14, chip: 'Apple M3 Max' }, // MacBook Pro 14" M3 Max
   { w: 1728, h: 1117, cores: 12, chip: 'Apple M3 Pro' }, // MacBook Pro 16" M3 Pro
@@ -68,6 +80,13 @@ const MAC_MODELS = [
   { w: 1728, h: 1117, cores: 16, chip: 'Apple M4 Max' }, // MacBook Pro 16" M4 Max
 ];
 
+// v6 : helper pour forcer un nombre pair (aucun CPU réel n'a 15 cores — iphey "butterfly" red flag).
+// Si le vrai hardware est impair (CPU hyper-threadé bizarre, VPS taillé custom), on arrondit au pair inférieur.
+function evenCores(n) {
+  if (n <= 2) return 2;
+  return n % 2 === 0 ? n : n - 1;
+}
+
 // real = { width, height, gpuVendor ('intel'|'nvidia'|'amd'), cores, platform }
 // v2 (10/12, IPFighter « Fingerprint masking : Detected ») :
 //  - Mac : AUCUNE fausse carte graphique ni faux écran (les chaînes Windows/Direct3D sur un Mac se voyaient tout de suite) :
@@ -76,7 +95,8 @@ const MAC_MODELS = [
 function generate(seed, real) {
   const rnd = seeded(seed);
   const platform = real.platform || process.platform;
-  const maxCores = Math.max(4, real.cores || 8);
+  // v6 fix "butterfly" : maxCores forcé au pair (15 cores vus par iphey = impossible).
+  const maxCores = evenCores(Math.max(4, real.cores || 8));
   if (platform === 'darwin') {
     // v4 (18/12) : chaque profil est un « Mac virtuel » cohérent (écran + puce + cœurs)
     // plutôt que le vrai Mac partagé par tous les profils. On plafonne au vrai nombre de cœurs
@@ -84,7 +104,7 @@ function generate(seed, real) {
     const fits = MAC_MODELS.filter((m) => m.cores <= maxCores);
     const m = pick(fits.length ? fits : MAC_MODELS, rnd);
     return {
-      v: 5,
+      v: 6,
       mac: true,
       screen: { width: m.w, height: m.h, availHeight: m.h - 25 }, // barre de menu macOS ~25 px, Dock caché
       gpu: {
@@ -94,21 +114,31 @@ function generate(seed, real) {
       cores: m.cores,
       memory: 8,
       noise: 1 + Math.floor(rnd() * 0x7ffffffe),
+      // v6 : userAgentData cohérent avec macOS pour échapper au test "architecture" d'iphey
+      uaPlatform: 'macOS',
+      uaArch: 'arm',
+      uaBitness: '64',
     };
   }
   const fits = SCREENS.filter(([w, h]) => w >= real.width && h >= real.height);
   const [w, h] = fits.length ? pick(fits, rnd) : [real.width, real.height];
   const vendor = real.gpuVendor || 'intel';
   const renderer = pick(GPUS[vendor], rnd);
-  const cores = pick([4, 6, 8, 8, 12, 16].filter((c) => c <= maxCores), rnd) || 4;
+  // v6 fix "butterfly" : cores TOUJOURS pair, pool restreint aux valeurs réalistes de CPU 2026.
+  const coresPool = [4, 6, 8, 8, 10, 12, 16].filter((c) => c <= maxCores);
+  const cores = coresPool.length ? pick(coresPool, rnd) : 4;
   const memory = pick([4, 8, 8, 8], rnd);
   return {
-    v: 5,
+    v: 6,
     screen: { width: w, height: h, availHeight: h - 40 },
     gpu: { vendor: `Google Inc. (${VENDOR_NAME[vendor]})`, renderer: `ANGLE (${VENDOR_NAME[vendor]}, ${renderer} Direct3D11 vs_5_0 ps_5_0, D3D11)` },
     cores,
     memory,
     noise: 1 + Math.floor(rnd() * 0x7ffffffe),
+    // v6 fix "leopard" : userAgentData cohérent avec UA Win64/x64 — x86 + bitness:"64" = combinaison Chrome stable.
+    uaPlatform: 'Windows',
+    uaArch: 'x86',
+    uaBitness: '64',
   };
 }
 
@@ -130,8 +160,19 @@ function localeFor(countryCode) {
 // v5 (23/12) : NOISE DÉSACTIVÉ (canvas/audio/measureText) — Formol détectait « noise added while drawing »
 // comme « tampered browser » à cause du bruit, même minimal. On garde le spoof HARDWARE (écran, GPU, cœurs,
 // mémoire) qui différencie bien les profils sans se trahir côté primitives.
+// v6 (27/12) : masquage navigator.brave (sinon iphey voit "GPU: Brave") + override complet userAgentData
+// (sinon iphey voit "Architecture: x86" comme incohérent avec le UA Win64/x64).
 function injectionScript(fp, { rtcRelay = true } = {}) {
-  const cfg = fp ? { cores: fp.cores, memory: fp.memory, screen: fp.screen || null, gpu: fp.gpu || null, noise: fp.noise || 0 } : null;
+  const cfg = fp ? {
+    cores: fp.cores,
+    memory: fp.memory,
+    screen: fp.screen || null,
+    gpu: fp.gpu || null,
+    noise: fp.noise || 0,
+    uaPlatform: fp.uaPlatform || null,
+    uaArch: fp.uaArch || null,
+    uaBitness: fp.uaBitness || null,
+  } : null;
   return `(() => {
   // Registre partagé par tous les cadres de la page (même origine) : toString() lu depuis un autre cadre reste correct
   const KEY = Symbol.for('v8.inspector.ctx');
@@ -154,6 +195,20 @@ function injectionScript(fp, { rtcRelay = true } = {}) {
     const g = wrap(d.get, 'get ' + prop, (t, thisArg, args) => { Reflect.apply(t, thisArg, args); return val; });
     Object.defineProperty(proto, prop, { ...d, get: g });
   };
+  // v6 fix "pineapple" : masque navigator.brave qui exposait le vrai moteur Brave (iphey voyait "GPU: Brave").
+  // Brave injecte navigator.brave.isBrave() comme marqueur ; on supprime l'API entièrement pour que
+  // navigator ressemble à un vrai Chrome. Delete est propre (pas de trace "property existe mais returns false").
+  try {
+    if (self.navigator && 'brave' in self.navigator) {
+      const navProto = self.Navigator && self.Navigator.prototype;
+      // Si c'est une property sur l'instance : delete direct
+      delete self.navigator.brave;
+      // Si c'est sur le prototype : on remplace par un descriptor "absent"
+      if (navProto && 'brave' in navProto) {
+        try { delete navProto.brave; } catch {}
+      }
+    }
+  } catch {}
   if (cfg) {
     const navProto = (self.Navigator || self.WorkerNavigator || {}).prototype;
     getter(navProto, 'hardwareConcurrency', cfg.cores);
@@ -180,6 +235,36 @@ function injectionScript(fp, { rtcRelay = true } = {}) {
       });
       Object.defineProperty(C.prototype, 'getParameter', { ...d, value: p });
     }
+    // v6 fix "leopard" : override navigator.userAgentData.getHighEntropyValues() pour renvoyer
+    // architecture + bitness cohérents avec l'UA. iphey compare UA (Win64;x64) à userAgentData et
+    // flag si bitness est absent ou si platform ne matche pas. On force Windows + x86 + 64-bit.
+    try {
+      const uad = self.navigator && self.navigator.userAgentData;
+      if (uad && typeof uad.getHighEntropyValues === 'function' && cfg.uaPlatform) {
+        const orig = uad.getHighEntropyValues.bind(uad);
+        const overrides = {
+          platform: cfg.uaPlatform,
+          architecture: cfg.uaArch,
+          bitness: cfg.uaBitness,
+          // platformVersion est Windows 11 par défaut (15.0.0 est la version NT que Chrome renvoie pour Win11)
+          platformVersion: cfg.uaPlatform === 'Windows' ? '15.0.0' : (cfg.uaPlatform === 'macOS' ? '14.0.0' : ''),
+          wow64: false,
+          model: '',
+        };
+        const wrapped = wrap(uad.getHighEntropyValues, 'getHighEntropyValues', async (t, thisArg, args) => {
+          const real = await Reflect.apply(t, thisArg, args);
+          const out = { ...real };
+          const hints = args[0] || [];
+          for (const h of hints) {
+            if (overrides[h] !== undefined) out[h] = overrides[h];
+          }
+          return out;
+        });
+        Object.defineProperty(uad, 'getHighEntropyValues', { value: wrapped, writable: true, configurable: true });
+        // Override platform aussi sur l'instance synchrone
+        try { Object.defineProperty(uad, 'platform', { get: () => cfg.uaPlatform, configurable: true }); } catch {}
+      }
+    } catch {}
   }
   // v5 (23/12 soir, Raphaël, score Formol 86) : NOISE CANVAS/AUDIO/measureText DÉSACTIVÉ.
   // Formol identifiait 4 signaux « tampered browser » à cause du bruit :
