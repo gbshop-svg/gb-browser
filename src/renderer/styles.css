@@ -382,3 +382,20 @@ textarea.input { resize: vertical; min-height: 90px; font-family: Consolas, mono
 .hours { display: inline-flex; gap: 6px; align-items: center; }
 .hours .input { width: 70px; }
 .pill { white-space: nowrap; }
+
+/* ── 2.9.90 : ban à vie + recours ────────────────────────────────── */
+/* Ligne du tableau d'un profil banni à vie : fond rouge pâle pour attirer l'œil */
+tr.banned-row { background: rgba(239, 68, 68, 0.04); }
+tr.banned-row:hover { background: rgba(239, 68, 68, 0.08); }
+tr.banned-row .pcell .pname { text-decoration: line-through; opacity: .78; }
+/* Badge « BANNI À VIE » dans la cellule statut */
+.badge.red { background: #fee2e2; color: #991b1b; border: 1px solid #fecaca; font-weight: 700; }
+[data-theme="dark"] .badge.red { background: rgba(239, 68, 68, .14); color: #fca5a5; border-color: rgba(239, 68, 68, .3); }
+/* Bandeau rouge « X recours à faire » sur l'accueil */
+.card.recours-banner { transition: background .15s; font-size: 14px; }
+.card.recours-banner:hover { background: #fde8e8 !important; }
+[data-theme="dark"] .card.recours-banner { background: rgba(239, 68, 68, .12) !important; border-color: rgba(239, 68, 68, .3) !important; color: #fca5a5 !important; }
+[data-theme="dark"] .card.recours-banner:hover { background: rgba(239, 68, 68, .18) !important; }
+/* Zone de texte pour éditer le template de recours dans Paramètres */
+.recours-template { width: 100%; min-height: 180px; font-family: inherit; font-size: 13px; line-height: 1.5; padding: 10px 12px; border: 1px solid var(--border-2); border-radius: 8px; background: var(--card); color: var(--text-1); resize: vertical; }
+.recours-template:focus { outline: 2px solid var(--accent); outline-offset: -1px; }

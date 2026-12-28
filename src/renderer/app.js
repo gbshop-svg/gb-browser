@@ -268,7 +268,7 @@ function profileCell(p, withVinted = false) {
 function filteredProfiles() {
   const q = S.search.trim().toLowerCase();
   return S.data.profiles
-    .filter((p) => (S.filter === 'all' ? true : S.filter === 'open' ? p.open : p.status === S.filter))
+    .filter((p) => (S.filter === 'all' ? true : S.filter === 'open' ? p.open : S.filter === 'banned' ? p.banned : p.status === S.filter))
     .filter((p) => !q || [p.name, p.notes, p.px && p.px.label, p.proxyTest && p.proxyTest.ip, pcode(p.num), p.dotbAccountLabel, ...(p.tags || [])].join(' ').toLowerCase().includes(q))
     .sort((a, b) => a.num - b.num);
 }
@@ -284,7 +284,10 @@ function pageProfiles() {
   const onlineLinked = accs ? ps.filter((p) => p.dotbAccountId && dotbStateOf(p).cls === 'green').length : 0;
   const lastAt = S.dotb['/accounts'] && S.dotb['/accounts'].at;
 
+  // 2.9.90 : nouvelle chip « Bannis » (uniquement s'il y en a) pour filtrer rapidement.
+  const bannedN = ps.filter((p) => p.banned).length;
   const chips = [{ k: 'all', label: 'Tous', n: ps.length }, { k: 'open', label: 'Ouverts', n: openN, color: '#3b82f6' }]
+    .concat(bannedN ? [{ k: 'banned', label: 'Bannis', n: bannedN, color: '#ef4444' }] : [])
     .concat(STATUSES.map((s) => ({ k: s.k, label: s.label, color: s.color, n: ps.filter((p) => p.status === s.k).length })));
 
   const strip = d.settings.hasDotbToken
@@ -307,6 +310,21 @@ function pageProfiles() {
       ${stat('globe', '#64748b', ps.filter((p) => p.px).length, 'Proxies configurés', `<small> · ${ps.filter((p) => p.proxyTest && p.proxyTest.ok).length} OK</small>`)}
       ${stat('bolt', '#f59e0b', `${linked}/${ps.length}`, 'Liés à DotB')}
     </div>
+    ${(() => {
+      // 2.9.90 : bandeau d'alerte « X recours à faire » en haut de l'accueil s'il y a des profils bannis sans recours envoyé.
+      // Cliquable → filtre la liste sur les comptes bannis.
+      const recoursPending = ps.filter((p) => p.banned && (p.recoursStatus === 'pending' || !p.recoursStatus));
+      const recoursSent = ps.filter((p) => p.banned && p.recoursStatus === 'sent').length;
+      if (!recoursPending.length && !recoursSent) return '';
+      const parts = [];
+      if (recoursPending.length) parts.push(`<b>${recoursPending.length}</b> recours à envoyer`);
+      if (recoursSent) parts.push(`<b>${recoursSent}</b> recours en attente`);
+      return `<div class="card recours-banner" data-act="filter-banned" style="cursor:pointer;background:#fef2f2;border:1px solid #fecaca;color:#991b1b;padding:14px 18px;display:flex;align-items:center;gap:12px">
+        <span style="font-size:20px">⛔</span>
+        <div style="flex:1"><b>Comptes bannis à vie</b> · ${parts.join(' · ')}</div>
+        <span style="font-size:13px;opacity:.8">Clic pour voir ›</span>
+      </div>`;
+    })()}
     <div class="card table-card" style="flex:1;min-height:300px">
       <div class="toolbar">
         ${chips.map((c) => `<span class="chip ${S.filter === c.k ? 'active' : ''}" data-filter="${c.k}">${c.color ? `<span class="cd" style="background:${c.color}"></span>` : ''}${c.label} <span class="n">${c.n}</span></span>`).join('')}
@@ -353,18 +371,43 @@ function rowProfile(p) {
   const dotbCell = `<span class="badge ${ds.cls}" title="${esc(p.dotbAccountLabel || '')}"><span class="bd" style="background:${ds.cls === 'green' ? '#22c55e' : ds.cls === 'orange' ? '#f59e0b' : 'var(--text-3)'}"></span>${esc(ds.label)}</span>`;
   const clock = p.warmClock ? `<span class="warm-chrono" data-start="${p.warmClock.start}" data-min="${p.warmClock.minutes}" style="font-variant-numeric:tabular-nums;font-weight:600;margin-left:6px">⏱ ${chronoText(p.warmClock.start, p.warmClock.minutes)}</span>` : '';
   const busy = p.busy ? `<span class="busy-label" title="${esc(p.busy)}"><span class="spin"></span>${esc(p.busy.length > 28 ? p.busy.slice(0, 27) + '…' : p.busy)}${clock}</span>${p.busy.startsWith('Warm') ? `<button class="btn sm" data-act="warm-stop" data-id="${p.id}">Arrêter</button>` : ''}` : '';
-  const action = p.launching && !p.open
-    ? `<button class="btn wait-btn" disabled><span class="spin"></span>Lancement…</button>`
-    : p.open
-      ? `<button class="btn" data-act="show" data-id="${p.id}" title="Mettre la fenêtre du profil devant">${ic('play')}Afficher</button><button class="btn close-btn" data-act="close" data-id="${p.id}">${ic('square')}Fermer</button>`
-      : `<button class="btn open-btn" data-act="open" data-id="${p.id}">${ic('play')}Ouvrir</button>`;
-  return `<tr class="${S.selected.has(p.id) ? 'sel' : ''}" data-row="${p.id}">
+  // 2.9.90 : profil banni → pas de bouton Ouvrir, pas de bouton Afficher s'il n'est pas en mode recours.
+  // Un gros bouton rouge « Envoyer le recours » remplace tout, sauf si le recours est déjà envoyé (statut 'sent').
+  let action;
+  if (p.banned) {
+    if (p.recoursStatus === 'sent') {
+      action = `<button class="btn" data-act="mark-recours-rejected" data-id="${p.id}" title="Si Vinted a refusé le recours">${ic('xcircle')}Refusé</button><button class="btn sm" data-act="unmark-banned" data-id="${p.id}" title="Annuler le ban (si tu l'as marqué par erreur)">Réactiver</button>`;
+    } else if (p.open) {
+      // Profil ouvert en mode recours
+      action = `<button class="btn" data-act="show" data-id="${p.id}">${ic('play')}Afficher</button><button class="btn" data-act="prefill-recours" data-id="${p.id}" title="Re-pré-remplir le texte">Pré-remplir</button><button class="btn open-btn" data-act="mark-recours-sent" data-id="${p.id}" title="Je viens de cliquer Envoyer sur Vinted">${ic('check')}Recours envoyé</button>`;
+    } else {
+      action = `<button class="btn open-btn" data-act="send-recours" data-id="${p.id}" style="background:#ef4444;color:#fff">${ic('alert')}Envoyer le recours</button>`;
+    }
+  } else {
+    action = p.launching && !p.open
+      ? `<button class="btn wait-btn" disabled><span class="spin"></span>Lancement…</button>`
+      : p.open
+        ? `<button class="btn" data-act="show" data-id="${p.id}" title="Mettre la fenêtre du profil devant">${ic('play')}Afficher</button><button class="btn close-btn" data-act="close" data-id="${p.id}">${ic('square')}Fermer</button>`
+        : `<button class="btn open-btn" data-act="open" data-id="${p.id}">${ic('play')}Ouvrir</button>`;
+  }
+  // Badge statut : en mode banni, remplace par un badge rouge « BANNI À VIE » (+ sous-statut recours)
+  let statusBadge;
+  if (p.banned) {
+    const sub = p.recoursStatus === 'sent' ? 'recours envoyé'
+      : p.recoursStatus === 'rejected' ? 'recours refusé'
+      : p.recoursStatus === 'accepted' ? 'recours accepté'
+      : 'recours à faire';
+    statusBadge = `<span class="badge red" title="${esc(p.banReason || 'Compte Vinted banni à vie')}" style="background:#fee2e2;color:#991b1b;border:1px solid #fecaca"><span class="bd" style="background:#ef4444"></span>⛔ BANNI · ${sub}</span>`;
+  } else {
+    statusBadge = `<span class="badge grey status-click" data-act="row-status" data-id="${p.id}">${st ? `<span class="bd" style="background:${st.color}"></span>${st.label}` : '—'}</span>`;
+  }
+  return `<tr class="${S.selected.has(p.id) ? 'sel' : ''}${p.banned ? ' banned-row' : ''}" data-row="${p.id}">
     <td><input type="checkbox" data-sel="${p.id}" ${S.selected.has(p.id) ? 'checked' : ''}></td>
     <td>${profileCell(p, true)}</td>
     <td><div class="tags">${(p.tags || []).map((t, i) => `<span class="tag" title="Clic pour retirer" data-act="rm-tag" data-id="${p.id}" data-i="${i}">${esc(t)}</span>`).join('')}<span class="addtag" data-act="add-tag" data-id="${p.id}">+ Tag</span></div></td>
     <td>${proxyCell(p)}</td>
     <td>${dotbCell}</td>
-    <td><span class="badge grey status-click" data-act="row-status" data-id="${p.id}">${st ? `<span class="bd" style="background:${st.color}"></span>${st.label}` : '—'}</span></td>
+    <td>${statusBadge}</td>
     <td><div class="row-actions">${busy}${action}<span class="more" data-act="row-menu" data-id="${p.id}">${ic('dots')}</span></div></td>
   </tr>`;
 }
@@ -1030,6 +1073,21 @@ function pageSettings() {
           <div class="setrow"><div class="st"><b>Mise à jour automatique</b><span>GB Browser installé (.exe) se met à jour tout seul depuis GitHub : téléchargement en arrière-plan, installation au prochain redémarrage.</span></div>
             <div class="toggle ${s.autoUpdate !== false ? 'on' : ''}" data-act="tg-setting" data-k="autoUpdate"></div></div>
         </div>
+
+        <!-- 2.9.90 : card Recours Vinted — modèle de texte + URL de la page de contestation -->
+        <div class="card">
+          <div class="card-head"><div class="hi" style="color:#ef4444;background:rgba(239,68,68,.12)">${ic('alert')}</div>
+            <div><h3>Recours Vinted</h3><div class="hs">Modèle pré-rempli quand tu ouvres un profil banni en mode recours. Tu relis toujours avant d'envoyer.</div></div></div>
+          <div class="card-body">
+            <div class="field"><label>Page de contestation Vinted</label>
+              <input class="input mono" id="set-recours-url" value="${esc(s.recoursUrl || 'https://www.vinted.fr/help/customer-support')}" placeholder="https://www.vinted.fr/help/customer-support">
+              <div class="hint">URL ouverte automatiquement quand tu cliques « Envoyer le recours » sur un profil banni.</div></div>
+            <div class="field"><label>Modèle de recours</label>
+              <textarea id="set-recours-template" class="recours-template" placeholder="Bonjour,&#10;&#10;Je conteste la suspension...">${esc(s.recoursTemplate || '')}</textarea>
+              <div class="hint">Un seul recours par compte — rédige sobrement et factuellement. Le texte est pré-rempli ; tu relis et ajustes avant d'envoyer sur Vinted.</div></div>
+          </div>
+          <div class="card-foot"><button class="btn primary" data-act="save-recours">${ic('check')}Enregistrer le modèle</button></div>
+        </div>
       </div>
     </div>
   </div>`;
@@ -1414,6 +1472,46 @@ const ACTIONS = {
   open: (el) => openProfiles([el.dataset.id]),
   close: (el) => gb.invoke('profile:close', [el.dataset.id]),
   show: async (el) => { const r = await gb.invoke('profile:show', el.dataset.id); if (r && r.ok === false) toast(r.error || 'Impossible d’afficher', 'err'); },
+  // ── 2.9.90 : ban à vie + recours ────────────────────────────────────────
+  'filter-banned': () => { S.filter = 'banned'; render(); },
+  'send-recours': async (el) => {
+    const p = prof(el.dataset.id); if (!p) return;
+    toast(`${pcode(p.num)} : ouverture en mode recours (ni DotB, ni warm) — relis puis clique Envoyer`);
+    const r = await gb.invoke('profile:sendRecours', el.dataset.id);
+    if (r && r.ok === false) toast(r.error || 'Impossible d’ouvrir le recours', 'err');
+  },
+  'prefill-recours': async (el) => {
+    const r = await gb.invoke('profile:prefillRecours', el.dataset.id);
+    if (r && r.ok === false) toast(r.error || 'Pré-remplissage impossible', 'err');
+    else toast('Texte pré-rempli — relis et ajuste si besoin');
+  },
+  'mark-recours-sent': async (el) => {
+    const p = prof(el.dataset.id); if (!p) return;
+    if (!confirm(`Confirme-tu avoir cliqué « Envoyer » sur Vinted pour ${pcode(p.num)} ${p.name} ?\n\nUn seul recours par compte — ne le marque pas comme envoyé si tu ne l'as pas encore fait.`)) return;
+    const r = await gb.invoke('profile:markRecoursSent', el.dataset.id);
+    if (r && r.ok === false) toast(r.error || 'Erreur', 'err');
+    else toast('Recours marqué comme envoyé — en attente de Vinted');
+  },
+  'mark-recours-rejected': async (el) => {
+    const p = prof(el.dataset.id); if (!p) return;
+    if (!confirm(`Vinted a refusé le recours pour ${pcode(p.num)} ${p.name} ?`)) return;
+    await gb.invoke('profile:markRecoursRejected', el.dataset.id);
+    toast('Recours marqué comme refusé');
+  },
+  'unmark-banned': async (el) => {
+    const p = prof(el.dataset.id); if (!p) return;
+    if (!confirm(`Réactiver ${pcode(p.num)} ${p.name} ?\n\nÀ faire uniquement si le ban était une erreur, ou si le recours a été accepté par Vinted.`)) return;
+    await gb.invoke('profile:unmarkBanned', el.dataset.id);
+    toast('Profil réactivé');
+  },
+  'mark-banned': async (el) => {
+    const p = prof(el.dataset.id); if (!p) return;
+    const reason = prompt(`Marquer ${pcode(p.num)} ${p.name} comme banni à vie ?\n\nMotif (facultatif) :`, p.banReason || 'activité frauduleuse');
+    if (reason === null) return;
+    const r = await gb.invoke('profile:markBanned', el.dataset.id, { reason: reason.trim() || null });
+    if (r && r.ok === false) toast(r.error || 'Erreur', 'err');
+    else toast(`${pcode(p.num)} marqué banni — profil fermé, recours à envoyer`);
+  },
   'add-tag': (el) => tagPopover(el, prof(el.dataset.id)),
   'rm-tag': (el) => {
     const p = prof(el.dataset.id);
@@ -1489,6 +1587,18 @@ const ACTIONS = {
       } }] : []),
       { label: 'Importer des connexions', icon: 'upload', run: () => cookieImportModal(p.id) },
       { label: 'Ouvrir le dossier', icon: 'folder', run: () => gb.invoke('profile:folder', p.id) },
+      '-',
+      // 2.9.90 : actions ban à vie + recours (toujours visibles pour pouvoir annuler un ban par erreur)
+      { header: 'Ban à vie & recours' },
+      ...(p.banned ? [
+        { label: 'Envoyer le recours', icon: 'warning', run: () => actions['send-recours']({ dataset: { id: p.id } }) },
+        p.recoursStatus === 'sent'
+          ? { label: 'Marquer le recours comme refusé par Vinted', icon: 'x', run: () => actions['mark-recours-rejected']({ dataset: { id: p.id } }) }
+          : { label: 'Marquer le recours comme envoyé', icon: 'check', run: () => actions['mark-recours-sent']({ dataset: { id: p.id } }) },
+        { label: 'Annuler le ban (réactiver le profil)', icon: 'refresh', run: () => actions['unmark-banned']({ dataset: { id: p.id } }) },
+      ] : [
+        { label: 'Marquer comme banni à vie', icon: 'warning', danger: true, run: () => actions['mark-banned']({ dataset: { id: p.id } }) },
+      ]),
     ];
     openMenu(el, [
       p.open ? { label: 'Fermer', icon: 'square', run: () => gb.invoke('profile:close', [p.id]) }
@@ -1698,6 +1808,15 @@ const ACTIONS = {
   'toggle-welcome': () => gb.invoke('settings:save', { closeWelcome: S.data.settings.closeWelcome === false }),
   'pick-scalency': async () => { const f = await gb.invoke('settings:pickFolder'); if (f) { S.drafts['set-scalency'] = f; render(); } },
   'save-scalency': async () => { await gb.invoke('settings:save', { scalencyDir: $('#set-scalency').value.trim() }); delete S.drafts['set-scalency']; toast('Enregistré', 'ok'); },
+  // 2.9.90 : sauvegarde du modèle de recours et de l'URL de la page de contestation
+  'save-recours': async () => {
+    const url = ($('#set-recours-url').value || '').trim();
+    const tpl = ($('#set-recours-template').value || '').trim();
+    if (!tpl) return toast('Le modèle ne peut pas être vide', 'err');
+    if (url && !/^https?:\/\//i.test(url)) return toast('L’URL doit commencer par http(s)://', 'err');
+    await gb.invoke('settings:save', { recoursUrl: url || 'https://www.vinted.fr/help/customer-support', recoursTemplate: tpl });
+    toast('Modèle de recours enregistré', 'ok');
+  },
 };
 
 // ── Évènements ───────────────────────────────────────
