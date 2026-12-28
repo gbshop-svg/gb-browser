@@ -421,9 +421,20 @@ function prepareSession(p, locale) {
       prefs.profile.block_third_party_cookies = false;
       prefs.profile.default_content_setting_values = { ...(prefs.profile.default_content_setting_values || {}), cookies: 1 };
     }
+    // v2.9.86 (28/12 — Raphaël, ERR_BLOCKED_BY_CLIENT sur chrome-extension://.../dotb.html côté Chrome) :
+    // Chrome 127+ ignore silencieusement --load-extension pour un utilisateur normal → DotB (et toutes les
+    // extensions GB) ne se chargent pas. Google exige que « Mode développeur » soit ON dans chrome://extensions/
+    // pour autoriser --load-extension. On force la préférence correspondante dans le profil Chrome.
+    // Sur Brave (ou profil Sourcing Edge), ce flag n'est pas requis — on ne le pose que pour Chrome.
+    const engine = store.settings.browserEngine || 'brave';
+    const isChrome = engine === 'chrome' && !sourcingEdge(p);
+    if (isChrome) {
+      prefs.extensions = prefs.extensions || {};
+      prefs.extensions.ui = { ...(prefs.extensions.ui || {}), developer_mode: true };
+    }
     // Boucliers Brave coupés sur Vinted (et DotB) : la page se comporte comme chez un utilisateur normal,
     // et Brave ne brouille pas l'empreinte que GB applique déjà. Ils restent actifs sur les autres sites (warm).
-    const isBrave = (store.settings.browserEngine || 'brave') === 'brave' && !sourcingEdge(p);
+    const isBrave = engine === 'brave' && !sourcingEdge(p);
     if (isBrave && store.settings.shieldsOffVinted !== false) {
       const cs = prefs.profile.content_settings = prefs.profile.content_settings || {};
       const ex = cs.exceptions = cs.exceptions || {};
