@@ -71,6 +71,7 @@ const DEFAULT_SETTINGS = {
   fpEnabled: true,
   notify: true,
   ecoRam: true,
+  lightMode: false,         // mode léger : fenêtres cachées au ralenti (sauf DotB auto / warm / sourcing) et navigateurs en priorité basse
   allow3pCookies: true,
   memorySaver: true,
   autoUpdate: true,
@@ -166,12 +167,25 @@ function loadStore() {
 }
 store = loadStore();
 
-function save() {
+// Écriture regroupée : plusieurs save() rapprochés = une seule écriture disque (400 ms max d'attente).
+// flushSave() écrit tout de suite ; appelé à la fermeture de GB et de Windows.
+let saveTimer = null;
+function flushSave() {
+  if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
   const tmp = STORE_FILE + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(store, null, 2));
+  fs.writeFileSync(tmp, JSON.stringify(store));
   fs.renameSync(tmp, STORE_FILE);
 }
-save();
+function save() {
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    // Fichier verrouillé un instant (antivirus…) : on réessaie
+    try { flushSave(); } catch (e) { log(`Sauvegarde : ${e.message} — nouvel essai`, 'warn'); setTimeout(save, 2000); }
+  }, 400);
+}
+flushSave();
+process.on('exit', () => { if (saveTimer) try { flushSave(); } catch {} });
 
 // 22/12 : Configuration de la synchronisation GB Browser ↔ GB SHOP (canal A — métadonnées uniquement)
 sync.configure({ store, save, log: (m, lvl) => log(m, lvl), tokenFile: DEVICE_TOKEN_FILE });
@@ -192,7 +206,7 @@ function send(ch, data) {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(ch, data);
 }
 
-function publicState() {
+function publicState({ withLogs = true } = {}) {
   const b = browsers.detect(store.settings.browserPath);
   const { dotbToken, gbKey, ...settings } = store.settings;
   return {
@@ -227,7 +241,7 @@ function publicState() {
     settings: { ...settings, hasDotbToken: !!dotbToken, hasGbKey: !!gbKey, gbLink: gbLinkState, systemDark: nativeTheme.shouldUseDarkColors },
     browser: b,
     relays: [...running.values()].filter((r) => r.relay).length,
-    logs,
+    ...(withLogs ? { logs } : {}), // les lignes du journal arrivent déjà une par une (gb:log)
     dataDir: DATA_DIR,
     version: app.getVersion(),
   };
@@ -236,22 +250,26 @@ function publicState() {
 // on throttle les refresh d'UI à 200 ms au lieu de 30 ms (gain : /7 sur la fréquence des send),
 // et on garde une version sérialisée du dernier state envoyé pour sauter les updates identiques
 // (très fréquent quand plusieurs save() se succèdent sans rien changer de visible).
-let bcTimer = null, lastStateHash = '';
+// Fenêtre réduite ou cachée : rien n'est calculé, l'interface est mise à jour quand elle revient.
+let bcTimer = null, lastStateHash = '', bcMissed = false;
+const uiHidden = () => !mainWindow || mainWindow.isDestroyed() || mainWindow.isMinimized() || !mainWindow.isVisible();
 const broadcast = () => {
+  if (uiHidden()) { bcMissed = true; return; }
   if (bcTimer) return;
   bcTimer = setTimeout(() => {
     bcTimer = null;
-    const s = publicState();
+    if (uiHidden()) { bcMissed = true; return; }
+    const s = publicState({ withLogs: false });
     const j = JSON.stringify(s);
     if (j === lastStateHash) return; // aucun changement visible → on évite un rerender inutile
     lastStateHash = j;
     send('gb:state', s);
-  }, 200);
+  }, 400);
 };
 // Broadcast immédiat pour les gestes utilisateur (clic Ouvrir/Fermer) — pas de throttle.
 const broadcastNow = () => {
   if (bcTimer) { clearTimeout(bcTimer); bcTimer = null; }
-  const s = publicState();
+  const s = publicState({ withLogs: false });
   lastStateHash = JSON.stringify(s);
   send('gb:state', s);
 };
@@ -277,14 +295,30 @@ async function waitAlive(port, ms = 25000) {
   return false;
 }
 
-let polling = false;
+// Profils ouverts ou en cours de lancement : contrôlés à chaque passage. Profils fermés : toutes les 30 s
+// (sous Windows, tester un port fermé est lent, et le faire pour tous les profils toutes les 3 s coûte cher).
+let polling = false, lastFullPoll = 0;
+const missedPolls = new Map(); // id -> contrôles ratés d'affilée
 async function poll() {
   if (polling) return;
   polling = true;
   try {
     let changed = false;
-    await Promise.all(store.profiles.map(async (p) => {
+    const full = Date.now() - lastFullPoll >= 30000;
+    if (full) lastFullPoll = Date.now();
+    const list = full ? store.profiles : store.profiles.filter((p) => openSet.has(p.id) || launching.has(p.id) || running.has(p.id));
+    await Promise.all(list.map(async (p) => {
       const alive = await portAlive(portOf(p));
+      // PC chargé : un navigateur ouvert peut répondre trop tard. S'il tourne encore, il faut 4 échecs
+      // d'affilée avant de le dire fermé (sinon son relais proxy était coupé alors qu'il était ouvert).
+      if (alive) missedPolls.delete(p.id);
+      else if (openSet.has(p.id)) {
+        const r = running.get(p.id);
+        const exited = !!(r && r.child && (r.child.exitCode !== null || r.child.signalCode !== null));
+        const n = (missedPolls.get(p.id) || 0) + 1;
+        if (!exited && !userClosed.has(p.id) && n < 4) { missedPolls.set(p.id, n); return; }
+        missedPolls.delete(p.id);
+      }
       if (alive && !openSet.has(p.id)) {
         openSet.add(p.id); launching.delete(p.id); changed = true;
         // Profil ouvert (même avant cette version) : mémorisé pour être rouvert au démarrage de Windows
@@ -387,8 +421,8 @@ function buildArgs(p, extra = [], { disableFeatures = [], locale } = {}) {
     '--no-default-browser-check',
     '--password-store=basic', // 22/12 : rend le dossier Chromium portable entre appareils (handoff) sans encryption liée au Keychain/DPAPI
     // Le warm tourne dans une fenêtre en arrière-plan : elle doit continuer à s'afficher, défiler et cliquer
-    '--disable-backgrounding-occluded-windows',
-    '--disable-renderer-backgrounding',
+    // (mode léger : seulement les profils qui en ont besoin ; les autres ralentissent quand ils sont cachés)
+    ...(store.settings.lightMode && !p.dotbAuto && !p.sourcing && !noDotbSessions.has(p.id) ? [] : ['--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding']),
     '--disable-session-crashed-bubble',
     '--hide-crash-restore-bubble',
     `--lang=${loc.lang}`,
@@ -937,6 +971,7 @@ async function openProfile(id, { force = false, url = null, headless = false, no
     broadcast();
   });
   running.set(id, { child, relay });
+  if (store.settings.lightMode && child.pid) try { os.setPriority(child.pid, os.constants.priority.PRIORITY_BELOW_NORMAL); } catch {} // le reste du PC passe avant
   if (!headless && !noDotb && !(store.keepOpen || []).includes(id)) { store.keepOpen = [...(store.keepOpen || []), id]; save(); }
   if (!headless) {
     child.on('exit', (code, signal) => { lastExit.set(id, { code, signal, at: Date.now() }); });
@@ -2406,10 +2441,12 @@ async function purgeRam(id) {
     }
   } finally { c.close(); }
 }
-async function purgeAll() {
-  for (const id of openSet) {
+async function purgeAll({ auto = false } = {}) {
+  // Passage automatique : le nettoyage mémoire forcé fait monter le processeur, donc seulement si la RAM manque (< 25 % libre)
+  const needRam = !auto || os.freemem() / os.totalmem() < 0.25;
+  for (const id of [...openSet]) {
     if (busy.has(id)) continue;
-    await purgeRam(id).catch(() => {});
+    if (needRam) await purgeRam(id).catch(() => {});
     // 2.9.40 : fermeture des onglets inutiles (vides, nouvel onglet, doublons), jamais DotB / Vinted / SHEIN
     const p = findProfile(id);
     if (p && (await portAlive(portOf(p)).catch(() => false))) {
@@ -2674,7 +2711,7 @@ async function dotbWatch() {
 }
 
 // ── RAM utilisée par chaque profil (Windows) ──────────
-let ramCache = { at: 0, data: {} };
+let ramCache = { at: 0, data: {} }, ramPending = null;
 function measureRam() {
   return new Promise((resolve) => {
     if (process.platform === 'darwin') {
@@ -3609,6 +3646,8 @@ function createWindow() {
     },
   });
   mainWindow.setMenuBarVisibility(false);
+  for (const ev of ['restore', 'show', 'focus']) mainWindow.on(ev, () => { if (bcMissed) { bcMissed = false; broadcast(); } });
+  mainWindow.on('session-end', () => { try { flushSave(); } catch {} }); // arrêt de Windows
   mainWindow.loadFile(path.join(__dirname, '../renderer/index.html'));
   mainWindow.webContents.on('render-process-gone', (_, d) => log(`Interface plantée : ${d.reason}`, 'error'));
   mainWindow.webContents.on('preload-error', (_, p, e) => log(`Erreur preload : ${e.message}`, 'error'));
@@ -4026,7 +4065,12 @@ function setupIPC() {
     return p.fp;
   });
   handle('sys:ram', async () => {
-    if (Date.now() - ramCache.at > 10000) ramCache = { at: Date.now(), data: await measureRam() };
+    if (Date.now() - ramCache.at > 25000) {
+      // une seule mesure à la fois (chaque mesure lance un PowerShell)
+      ramPending = ramPending || measureRam().finally(() => { ramPending = null; });
+      const data = await ramPending;
+      ramCache = { at: Date.now(), data };
+    }
     return { profiles: ramCache.data, total: os.totalmem(), free: os.freemem() };
   });
 
@@ -4244,11 +4288,11 @@ function setupIPC() {
     clipboard.writeText(logs.map((l) => `${l.t} [${l.level}] ${l.msg}`).join('\n'));
     return true;
   });
-  handle('log:clear', () => { logs = []; broadcast(); return true; });
+  handle('log:clear', () => { logs = []; send('gb:state', publicState()); return true; });
 
   // Paramètres
   handle('settings:save', (data = {}) => {
-    const allowed = ['browserPath', 'browserEngine', 'profilesDir', 'startUrl', 'gbUrl', 'theme', 'dotbToken', 'proxyTimeout', 'warmIntensity', 'warmPaused', 'closeWelcome', 'scalencyDir', 'startUrls', 'fpEnabled', 'notify', 'ecoRam', 'autoWarm', 'allow3pCookies', 'autoPrudence', 'memorySaver', 'autoUpdate', 'morningCheck', 'pubAlert', 'gbKey', 'vintedIcon', 'shieldsOffVinted', 'autoStart', 'nightlyRestart', 'shieldsOffAll', 'nightShein', 'autoRaise', 'dotbRange', 'nightWarm', 'sourcingEdge', 'recoursUrl', 'recoursTemplate'];
+    const allowed = ['browserPath', 'browserEngine', 'profilesDir', 'startUrl', 'gbUrl', 'theme', 'dotbToken', 'proxyTimeout', 'warmIntensity', 'warmPaused', 'closeWelcome', 'scalencyDir', 'startUrls', 'fpEnabled', 'notify', 'ecoRam', 'lightMode', 'autoWarm', 'allow3pCookies', 'autoPrudence', 'memorySaver', 'autoUpdate', 'morningCheck', 'pubAlert', 'gbKey', 'vintedIcon', 'shieldsOffVinted', 'autoStart', 'nightlyRestart', 'shieldsOffAll', 'nightShein', 'autoRaise', 'dotbRange', 'nightWarm', 'sourcingEdge', 'recoursUrl', 'recoursTemplate'];
     for (const k of allowed) if (k in data) store.settings[k] = data[k];
     if ('profilesDir' in data) {
       store.settings.profilesDir = data.profilesDir || DEFAULT_PROFILES_DIR;
@@ -4294,7 +4338,13 @@ app.whenReady().then(() => {
   else log('Brave introuvable — installe Brave ou indique brave.exe dans Paramètres', 'error');
   poll();
   setInterval(poll, 3000);
-  setInterval(() => { for (const id of openSet) if (!busy.has(id)) refreshVinted(id); }, 60000);
+  // Un profil après l'autre, toutes les 3 min (avant : tous en même temps chaque minute = pic de processeur)
+  let checkingLogins = false;
+  setInterval(async () => {
+    if (checkingLogins) return;
+    checkingLogins = true;
+    try { for (const id of [...openSet]) if (openSet.has(id) && !busy.has(id)) await refreshVinted(id); } finally { checkingLogins = false; }
+  }, 180000);
   setTimeout(ensureDotb, 3000);
   setInterval(() => scheduler().catch(() => {}), 60000);
   setTimeout(() => scheduler().catch(() => {}), 20000);
@@ -4308,9 +4358,9 @@ app.whenReady().then(() => {
   setInterval(() => gbCommandsTick().catch(() => {}), 60e3); // ordres du connecteur Claude
   setTimeout(() => dotbAutoUpdate().catch(() => {}), 2 * 60e3); setInterval(() => dotbAutoUpdate().catch(() => {}), 30 * 60e3); // 2.9.52 : mise à jour auto de DotB
   // Nouvelles fenêtres ouvertes dans un profil : on leur remet l'icône Vinted
-  setInterval(() => { for (const id of openSet) applyTaskbarIcon(id).catch(() => {}); }, 15000);
+  setInterval(() => { for (const id of openSet) applyTaskbarIcon(id).catch(() => {}); }, 30000);
   setTimeout(() => gbPush().catch(() => {}), 45000);
-  setInterval(() => { if (store.settings.ecoRam !== false) purgeAll().catch(() => {}); }, 20 * 60e3);
+  setInterval(() => { if (store.settings.ecoRam !== false) purgeAll({ auto: true }).catch(() => {}); }, 20 * 60e3);
   setTimeout(() => refreshRealIp().then(checkConflicts).catch(() => {}), 8000);
   setupUpdater();
   applyAutoStart();

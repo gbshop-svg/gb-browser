@@ -97,6 +97,7 @@ async function refresh() {
 }
 
 gb.on('gb:state', (d) => {
+  if (!d.logs) d.logs = S.data ? S.data.logs : []; // le journal n'est plus renvoyé en entier à chaque mise à jour
   S.data = d;
   const ids = new Set(d.profiles.map((p) => p.id));
   for (const id of [...S.selected]) if (!ids.has(id)) S.selected.delete(id);
@@ -987,6 +988,8 @@ function pageSettings() {
             <div class="toggle ${s.memorySaver !== false ? 'on' : ''}" data-act="tg-setting" data-k="memorySaver"></div></div>
           <div class="setrow"><div class="st"><b>Économie de RAM</b><span>Un processus par site, cache limité, services Google inutiles coupés. Ne touche pas aux onglets Vinted ni à DotB.</span></div>
             <div class="toggle ${s.ecoRam !== false ? 'on' : ''}" data-act="tg-setting" data-k="ecoRam"></div></div>
+          <div class="setrow"><div class="st"><b>Mode léger</b><span>Pour un PC qui rame : les profils sans DotB automatique ralentissent quand leur fenêtre est cachée, et les navigateurs laissent passer le reste du PC en premier. Si un warm se bloque sur un profil déjà ouvert, désactive-le. S’applique à la prochaine ouverture des profils.</span></div>
+            <div class="toggle ${s.lightMode ? 'on' : ''}" data-act="tg-setting" data-k="lightMode"></div></div>
           <div class="setrow"><div class="st"><b>Démarrer avec Windows</b><span>Au démarrage du PC ou du VPS, GB Browser se lance tout seul et rouvre un par un les profils qui étaient ouverts (DotB relancé). Sur un VPS, la session Windows doit s’ouvrir automatiquement.</span></div>
             <div class="toggle ${s.autoStart !== false ? 'on' : ''}" data-act="tg-setting" data-k="autoStart"></div></div>
           <div class="setrow"><div class="st"><b>Redémarrage de nuit (4 h)</b><span>Chaque nuit, les profils ouverts sont fermés puis rouverts un par un : la RAM repart à zéro, DotB et ses automatisations sont relancés. Évite les ralentissements après plusieurs jours.</span></div>
@@ -1889,12 +1892,15 @@ document.addEventListener('change', (e) => {
   }
 });
 
+// Recherche : on redessine quand la frappe s'arrête, pas à chaque lettre
+let soonTimer = null;
+function renderSoon() { clearTimeout(soonTimer); soonTimer = setTimeout(render, 120); }
 document.addEventListener('input', (e) => {
   const id = e.target.id;
-  if (id === 'search') { S.search = e.target.value; return render(); }
-  if (id === 'proxy-search') { S.proxySearch = e.target.value; return render(); }
-  if (id === 'log-search') { S.logSearch = e.target.value; return render(); }
-  if (id === 'health-search') { S.healthSearch = e.target.value; return render(); }
+  if (id === 'search') { S.search = e.target.value; return renderSoon(); }
+  if (id === 'proxy-search') { S.proxySearch = e.target.value; return renderSoon(); }
+  if (id === 'log-search') { S.logSearch = e.target.value; return renderSoon(); }
+  if (id === 'health-search') { S.healthSearch = e.target.value; return renderSoon(); }
   if (id && $('#main').contains(e.target)) S.drafts[id] = e.target.value;
 });
 

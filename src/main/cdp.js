@@ -22,6 +22,9 @@ class CDP {
   constructor(socket) {
     this.socket = socket;
     this.buf = Buffer.alloc(0);
+    this.chunks = [];  // paquets en attente
+    this.have = 0;     // octets reçus et pas encore lus
+    this.need = 2;     // octets nécessaires pour lire la suite
     this.frag = [];
     this.nextId = 1;
     this.pending = new Map();
@@ -82,7 +85,17 @@ class CDP {
   }
 
   _onData(d) {
-    this.buf = Buffer.concat([this.buf, d]);
+    this.chunks.push(d);
+    this.have += d.length;
+    if (this.have < this.need) return; // gros message incomplet : on attend sans tout recopier à chaque paquet
+    this.buf = Buffer.concat([this.buf, ...this.chunks]);
+    this.chunks = [];
+    this.need = 2;
+    this._read();
+    this.have = this.buf.length;
+  }
+
+  _read() {
     for (;;) {
       if (this.buf.length < 2) return;
       const b0 = this.buf[0], b1 = this.buf[1];
@@ -95,7 +108,7 @@ class CDP {
       else if (len === 127) { if (this.buf.length < 10) return; len = Number(this.buf.readBigUInt64BE(2)); off = 10; }
       let mask = null;
       if (masked) { if (this.buf.length < off + 4) return; mask = this.buf.slice(off, off + 4); off += 4; }
-      if (this.buf.length < off + len) return;
+      if (this.buf.length < off + len) { this.need = off + len; return; }
       let payload = this.buf.slice(off, off + len);
       if (mask) { payload = Buffer.from(payload); for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3]; }
       this.buf = this.buf.slice(off + len);

@@ -30,8 +30,21 @@ public static class GbIcon {
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
-  [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr LoadImage(IntPtr hi, string name, uint type, int cx, int cy, uint flags);
+  [DllImport("user32.dll", SetLastError = true)] static extern IntPtr SendMessageTimeout(IntPtr h, uint m, IntPtr w, IntPtr l, uint flags, uint ms, out IntPtr res);
+  // Icônes chargées une seule fois (avant : 2 nouvelles à chaque passage, jamais libérées)
+  static readonly System.Collections.Generic.Dictionary<string, IntPtr> ICONS = new System.Collections.Generic.Dictionary<string, IntPtr>();
+  // Fenêtres déjà traitées : on n'y retouche que si leur icône ou leur nom a changé
+  static readonly System.Collections.Generic.Dictionary<IntPtr, string> DONE = new System.Collections.Generic.Dictionary<IntPtr, string>();
+  static IntPtr Icon(string ico, int size) {
+    string k = size + "|" + ico; IntPtr h;
+    if (ICONS.TryGetValue(k, out h) && h != IntPtr.Zero) return h;
+    h = LoadImage(IntPtr.Zero, ico, 1, size, size, 0x10);
+    ICONS[k] = h;
+    return h;
+  }
+  // 0x2 = SMTO_ABORTIFHUNG : une fenêtre figée ne bloque plus tout
+  static bool Send(IntPtr h, uint m, IntPtr w, IntPtr l, out IntPtr res) { return SendMessageTimeout(h, m, w, l, 0x2, 500, out res) != IntPtr.Zero; }
   static readonly Guid FMT = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3");
   static void Set(IPropertyStore ps, uint pid, string val) {
     var k = new PROPERTYKEY { fmtid = FMT, pid = pid };
@@ -41,13 +54,20 @@ public static class GbIcon {
   }
   public static int Apply(uint pid, string ico, string appId, string name, string cmd) {
     int n = 0;
-    IntPtr big = LoadImage(IntPtr.Zero, ico, 1, 32, 32, 0x10), small = LoadImage(IntPtr.Zero, ico, 1, 16, 16, 0x10);
+    IntPtr big = Icon(ico, 32), small = Icon(ico, 16);
+    string key = pid + "|" + ico + "|" + appId + "|" + name + "|" + cmd;
+    if (DONE.Count > 500) DONE.Clear();
     EnumWindows((h, l) => {
       uint p; GetWindowThreadProcessId(h, out p);
       if (p != pid || !IsWindowVisible(h)) return true;
       var sb = new StringBuilder(64); GetClassName(h, sb, 64);
       if (sb.ToString() != "Chrome_WidgetWin_1") return true;
-      try {
+      string old; IntPtr cur;
+      bool known = DONE.TryGetValue(h, out old) && old == key;
+      if (known) {
+        if (!Send(h, 0x7F, (IntPtr)1, IntPtr.Zero, out cur) || cur == big) return true; // déjà bon, ou fenêtre figée
+      }
+      if (!known) try {
         Guid iid = new Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99");
         IPropertyStore ps;
         if (SHGetPropertyStoreForWindow(h, ref iid, out ps) == 0 && ps != null) {
@@ -59,8 +79,10 @@ public static class GbIcon {
           Marshal.ReleaseComObject(ps);
         }
       } catch {}
-      if (big != IntPtr.Zero) SendMessage(h, 0x80, (IntPtr)1, big);
-      if (small != IntPtr.Zero) SendMessage(h, 0x80, IntPtr.Zero, small);
+      bool ok = true;
+      if (big != IntPtr.Zero) ok = Send(h, 0x80, (IntPtr)1, big, out cur);
+      if (small != IntPtr.Zero) ok = Send(h, 0x80, IntPtr.Zero, small, out cur) && ok;
+      if (ok) DONE[h] = key;
       n++;
       return true;
     }, IntPtr.Zero);
@@ -142,4 +164,4 @@ function fetchIcon(url, dest) {
   });
 }
 
-module.exports = { apply, stop, fetchIcon };
+module.exports = { apply, stop, fetchIcon, proc: () => ps };
