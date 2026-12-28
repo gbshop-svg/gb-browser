@@ -358,8 +358,21 @@ function buildArgs(p, extra = [], { disableFeatures = [], locale } = {}) {
 // explicitement autorisés, ce qui permet à --load-extension de passer. La policy est posée dans HKCU donc
 // n'affecte que l'utilisateur courant du VPS Windows, pas tout le système. Elle reste en place après GB
 // Browser quit (bénin — autorise seulement nos propres extensions).
+// v2.9.88 (28/12 14h — Raphaël, test manuel Chrome Web Store validé) : DotB est publiée sur le Chrome
+// Web Store sous l'ID ancgmmmephcjikpmffmfinnlpamekedn, et l'install manuelle via
+// https://chromewebstore.google.com/detail/dotb-automate-your-wardrobe/<ID> fonctionne parfaitement
+// (extension signée Google = Chrome l'accepte sans dev mode ni restriction).
+// On ajoute donc ExtensionInstallForcelist qui force Chrome à télécharger et installer automatiquement
+// toute extension dont on connaît le webstoreId. Chrome tire les .crx signés depuis clients2.google.com
+// (URL d'update officielle du Web Store). Résultat : au premier lancement de n'importe quel profil
+// Chrome, DotB (et les autres extensions GB publiées) sont installées automatiquement, sans intervention
+// manuelle sur les 34 profils. Chrome affiche "Géré par votre organisation" — c'est bénin, c'est la
+// policy qui force l'install des extensions légitimes du Web Store.
+// Les extensions GB sans webstoreId (ex : gb-helper locale pour le memory saver) continuent par
+// --load-extension et bénéficient de l'ExtensionInstallAllowlist pour être autorisées en dev mode.
 // Sur Mac/Linux, Chrome lit les policies ailleurs et le use case Vinted multi-comptes y est plus rare, on
 // garde l'approche Preferences-only (déjà en place dans prepareSession).
+const CHROME_WEBSTORE_UPDATE_URL = 'https://clients2.google.com/service/update2/crx';
 let chromePolicyApplied = false;
 async function ensureChromeExtensionPolicy() {
   if (process.platform !== 'win32') return;
@@ -371,22 +384,50 @@ async function ensureChromeExtensionPolicy() {
   try {
     const { spawnSync } = require('child_process');
     const base = 'HKCU\\Software\\Policies\\Google\\Chrome';
-    // ExtensionInstallAllowlist : liste d'IDs explicitement autorisés (contourne le blocage dev mode)
+    // ExtensionInstallAllowlist : liste d'IDs explicitement autorisés (contourne le blocage dev mode
+    // pour les extensions déjà présentes dans le profil ou chargées via --load-extension)
     spawnSync('reg', ['delete', `${base}\\ExtensionInstallAllowlist`, '/f'], { windowsHide: true });
     spawnSync('reg', ['add', `${base}\\ExtensionInstallAllowlist`, '/f'], { windowsHide: true });
     extIds.forEach((id, i) => {
       spawnSync('reg', ['add', `${base}\\ExtensionInstallAllowlist`, '/v', String(i + 1), '/t', 'REG_SZ', '/d', id, '/f'], { windowsHide: true });
     });
+    // v2.9.88 : ExtensionInstallForcelist = force install depuis Chrome Web Store pour chaque webstoreId.
+    // Format du value : "<extension_id>;<update_url>". Chrome télécharge le .crx signé et l'installe au
+    // démarrage, sans dev mode ni intervention user. Marche pour TOUS les 34 profils d'un coup.
+    spawnSync('reg', ['delete', `${base}\\ExtensionInstallForcelist`, '/f'], { windowsHide: true });
+    spawnSync('reg', ['add', `${base}\\ExtensionInstallForcelist`, '/f'], { windowsHide: true });
+    extIds.forEach((id, i) => {
+      const value = `${id};${CHROME_WEBSTORE_UPDATE_URL}`;
+      spawnSync('reg', ['add', `${base}\\ExtensionInstallForcelist`, '/v', String(i + 1), '/t', 'REG_SZ', '/d', value, '/f'], { windowsHide: true });
+    });
     // ExtensionAllowedTypes : autorise les types "extension" (pas themes, pas hosted_app etc.)
     spawnSync('reg', ['delete', `${base}\\ExtensionAllowedTypes`, '/f'], { windowsHide: true });
     spawnSync('reg', ['add', `${base}\\ExtensionAllowedTypes`, '/f'], { windowsHide: true });
     spawnSync('reg', ['add', `${base}\\ExtensionAllowedTypes`, '/v', '1', '/t', 'REG_SZ', '/d', 'extension', '/f'], { windowsHide: true });
-    // DeveloperToolsAvailability : autorise DevTools (2 = toujours)
+    // DeveloperToolsAvailability : autorise DevTools (1 = toujours)
     spawnSync('reg', ['add', base, '/v', 'DeveloperToolsAvailability', '/t', 'REG_DWORD', '/d', '1', '/f'], { windowsHide: true });
     chromePolicyApplied = true;
-    log(`Policy Chrome écrite (whitelist ${extIds.length} extensions dont DotB)`);
+    log(`Policy Chrome écrite — ${extIds.length} extensions auto-installées depuis le Web Store (DotB & co)`);
   } catch (e) {
     log(`Policy Chrome : écriture échouée — ${e.message}`, 'warn');
+  }
+}
+
+// v2.9.88 : helper pour désactiver la Policy (utile quand l'utilisateur revient sur Brave et ne veut plus
+// voir "Géré par votre organisation" sur son Chrome personnel). Appelé depuis l'UI Paramètres si besoin.
+async function clearChromeExtensionPolicy() {
+  if (process.platform !== 'win32') return;
+  try {
+    const { spawnSync } = require('child_process');
+    const base = 'HKCU\\Software\\Policies\\Google\\Chrome';
+    for (const sub of ['ExtensionInstallAllowlist', 'ExtensionInstallForcelist', 'ExtensionAllowedTypes']) {
+      spawnSync('reg', ['delete', `${base}\\${sub}`, '/f'], { windowsHide: true });
+    }
+    spawnSync('reg', ['delete', base, '/v', 'DeveloperToolsAvailability', '/f'], { windowsHide: true });
+    chromePolicyApplied = false;
+    log('Policy Chrome retirée');
+  } catch (e) {
+    log(`Policy Chrome : suppression échouée — ${e.message}`, 'warn');
   }
 }
 
