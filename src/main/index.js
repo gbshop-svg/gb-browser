@@ -319,6 +319,20 @@ function buildArgs(p, extra = [], { disableFeatures = [], locale } = {}) {
   // Brave envoyait "Sec-CH-UA: Brave;v=159" à chaque requête → fingerprint-scan.com Bot Score 100/100.
   // On fusionne avec les autres disable-features via feats pour éviter d'avoir plusieurs --disable-features.
   feats.push('UserAgentClientHint', 'UserAgentClientHintFullVersionList', 'UserAgentClientHintsGREASEUpdate');
+  // v2.9.87 (28/12 — ERR_BLOCKED_BY_CLIENT DotB sur Chrome 128+) : combo d'approches pour forcer
+  // --load-extension malgré les restrictions Chrome 128+. Policy registry est posée par prepareSession()
+  // en amont ; ici on complète par les flags command line :
+  //  - --allowlisted-extension-id=<ID1>,<ID2>... : whitelist explicite par ID (contourne certaines protections)
+  //  - --extensions-on-chrome-urls : permet aux extensions d'injecter sur chrome:// URLs (utile pour DotB)
+  //  - --disable-features=ExtensionManifestV2Disabled : restaure le support MV2 si DotB est en MV2
+  const engine = store.settings.browserEngine || 'brave';
+  const chromeExtArgs = [];
+  if (engine === 'chrome' && !sourcingEdge(p)) {
+    const extIds = store.extensions.filter((e) => e.enabled && e.webstoreId).map((e) => e.webstoreId);
+    if (extIds.length) chromeExtArgs.push(`--allowlisted-extension-id=${extIds.join(',')}`);
+    chromeExtArgs.push('--extensions-on-chrome-urls');
+    feats.push('ExtensionManifestV2Disabled');
+  }
   return [
     `--user-data-dir=${udir(p)}`,
     `--remote-debugging-port=${portOf(p)}`,
@@ -333,9 +347,47 @@ function buildArgs(p, extra = [], { disableFeatures = [], locale } = {}) {
     `--lang=${loc.lang}`,
     `--accept-lang=${loc.accept}`,
     ...eco,
+    ...chromeExtArgs,
     ...(feats.length ? [`--disable-features=${[...new Set(feats)].join(',')}`] : []),
     ...extra,
   ];
+}
+
+// v2.9.87 (28/12 — Chrome 128+ ignore --load-extension) : pose une Enterprise Policy Windows via registre
+// qui whitelist les extensions de GB Browser. ExtensionInstallAllowlist indique à Chrome que ces IDs sont
+// explicitement autorisés, ce qui permet à --load-extension de passer. La policy est posée dans HKCU donc
+// n'affecte que l'utilisateur courant du VPS Windows, pas tout le système. Elle reste en place après GB
+// Browser quit (bénin — autorise seulement nos propres extensions).
+// Sur Mac/Linux, Chrome lit les policies ailleurs et le use case Vinted multi-comptes y est plus rare, on
+// garde l'approche Preferences-only (déjà en place dans prepareSession).
+let chromePolicyApplied = false;
+async function ensureChromeExtensionPolicy() {
+  if (process.platform !== 'win32') return;
+  if (chromePolicyApplied) return;
+  const engine = store.settings.browserEngine || 'brave';
+  if (engine !== 'chrome') return;
+  const extIds = store.extensions.filter((e) => e.enabled && e.webstoreId).map((e) => e.webstoreId);
+  if (!extIds.length) return;
+  try {
+    const { spawnSync } = require('child_process');
+    const base = 'HKCU\\Software\\Policies\\Google\\Chrome';
+    // ExtensionInstallAllowlist : liste d'IDs explicitement autorisés (contourne le blocage dev mode)
+    spawnSync('reg', ['delete', `${base}\\ExtensionInstallAllowlist`, '/f'], { windowsHide: true });
+    spawnSync('reg', ['add', `${base}\\ExtensionInstallAllowlist`, '/f'], { windowsHide: true });
+    extIds.forEach((id, i) => {
+      spawnSync('reg', ['add', `${base}\\ExtensionInstallAllowlist`, '/v', String(i + 1), '/t', 'REG_SZ', '/d', id, '/f'], { windowsHide: true });
+    });
+    // ExtensionAllowedTypes : autorise les types "extension" (pas themes, pas hosted_app etc.)
+    spawnSync('reg', ['delete', `${base}\\ExtensionAllowedTypes`, '/f'], { windowsHide: true });
+    spawnSync('reg', ['add', `${base}\\ExtensionAllowedTypes`, '/f'], { windowsHide: true });
+    spawnSync('reg', ['add', `${base}\\ExtensionAllowedTypes`, '/v', '1', '/t', 'REG_SZ', '/d', 'extension', '/f'], { windowsHide: true });
+    // DeveloperToolsAvailability : autorise DevTools (2 = toujours)
+    spawnSync('reg', ['add', base, '/v', 'DeveloperToolsAvailability', '/t', 'REG_DWORD', '/d', '1', '/f'], { windowsHide: true });
+    chromePolicyApplied = true;
+    log(`Policy Chrome écrite (whitelist ${extIds.length} extensions dont DotB)`);
+  } catch (e) {
+    log(`Policy Chrome : écriture échouée — ${e.message}`, 'warn');
+  }
 }
 
 // ── Empreinte : générée une fois par profil, cohérente avec le vrai PC ──
@@ -552,6 +604,8 @@ async function openProfile(id, { force = false, url = null, headless = false, no
   if (headless) { extra.push('--headless=new'); extra.push(url || 'about:blank'); }
   else { extra.push('about:blank'); prepareSession(p, locale); }
   lockWebrtc(p); // après prepareSession (qui réécrit les préférences)
+  // v2.9.87 : si Chrome, pose la policy registry Windows pour whitelister les extensions GB (une seule fois par session)
+  await ensureChromeExtensionPolicy();
 
   launching.add(id);
   broadcast();
