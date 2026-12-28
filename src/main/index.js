@@ -589,6 +589,119 @@ const noDotbSessions = new Set(); // profils ouverts par le warm : sans DotB (si
 // 2.9.45 : petit message dans le journal pendant l'attente entre deux lancements
 function busyNote(msg) { try { log(msg, 'info'); } catch {} }
 
+// 2.9.92 : trouve l'adresse de la conversation Vinted de blocage pour un profil banni.
+// Navigue vers /inbox, scanne les conversations système (Vinted Team / Support), trouve celle qui parle
+// du blocage définitif (« compte bloqué », « suspendu », « décision définitive », « permanently ») et renvoie son URL.
+// Fonctionne sur le profil déjà ouvert ; si fermé, l'ouvre en mode recours only sans navigation.
+async function findBlockingConvUrl(id) {
+  const p = findProfile(id);
+  if (!p) throw new Error('Profil introuvable');
+  if (!(await portAlive(portOf(p)))) {
+    const r = await openProfile(id, { recoursOnly: true, url: 'https://www.vinted.fr/inbox' });
+    if (!r.ok) throw new Error(r.error || 'Ouverture impossible');
+    await sleep(12000); // laisse l'inbox charger
+  }
+  const c = await CDP.forPort(portOf(p));
+  try {
+    const { targetInfos } = await c.send('Target.getTargets');
+    const pages = targetInfos.filter((t) => t.type === 'page' && /vinted\./i.test(t.url || ''));
+    if (!pages.length) throw new Error('Aucun onglet Vinted');
+    // Si on n'est pas sur /inbox, on y va dans l'onglet actif
+    let target = pages.find((t) => /\/inbox/.test(t.url || '')) || pages[0];
+    if (!/\/inbox/.test(target.url || '')) {
+      const { sessionId } = await c.send('Target.attachToTarget', { targetId: target.targetId, flatten: true });
+      await c.send('Page.navigate', { url: 'https://www.vinted.fr/inbox' }, sessionId).catch(() => {});
+      await c.send('Target.detachFromTarget', { sessionId }).catch(() => {});
+      await sleep(5000);
+    }
+    const { sessionId } = await c.send('Target.attachToTarget', { targetId: target.targetId, flatten: true });
+    // Script : parcourt les liens vers des conversations, cherche ceux dont l'aperçu mentionne un blocage définitif.
+    // Priorité au plus récent en haut de la liste. Marche sur l'inbox Vinted actuel ; tolère les variantes de wording.
+    const expr = `(() => {
+      try {
+        // Les liens vers une conv ressemblent à /inbox/{uuid} ; on prend ceux visibles dans la liste de gauche
+        const re = /\\/inbox\\/[0-9a-f-]{20,}/i;
+        const links = [...document.querySelectorAll('a[href]')].filter((a) => re.test(a.getAttribute('href') || ''));
+        if (!links.length) return { error: 'pas de conversation dans l inbox (deconnecte ?)' };
+        // Mots-clés qui identifient un blocage définitif. Accents optionnels pour tolérer les variations.
+        // Anglais/allemand/espagnol/italien ajoutés au cas où le compte a changé de langue.
+        const norm = (s) => s.normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toLowerCase();
+        const banWords = ['compte bloque', 'compte suspendu', 'compte desactive', 'bloque definitivement', 'definitivement bloque', 'suspendu definitivement', 'activite frauduleuse', 'account blocked', 'account suspended', 'permanently blocked', 'permanently suspended', 'konto gesperrt', 'konto deaktiviert', 'cuenta bloqueada', 'cuenta suspendida', 'account bloccato'];
+        const sysWords = ['vinted team', 'vinted support', 'equipe vinted', 'equipo vinted', 'vinted-team'];
+        // Pour chaque conv, on prend le texte de son conteneur parent (nom + aperçu du dernier message)
+        const scored = links.map((a) => {
+          let ctx = a;
+          for (let k = 0; k < 5 && ctx.parentElement; k++) ctx = ctx.parentElement;
+          const raw = (ctx.textContent || '').trim().replace(/\\s+/g, ' ');
+          const t = norm(raw);
+          const href = a.getAttribute('href');
+          const match = banWords.some((w) => t.includes(w));
+          const sys = sysWords.some((w) => t.includes(w));
+          const y = a.getBoundingClientRect().top;
+          return { href, txt: raw.slice(0, 200), match, sys, y };
+        }).filter((x) => x.match);
+        if (!scored.length) return { error: 'aucune conv ne mentionne un blocage' };
+        // Préfère une conv Vinted Team (sys) ; sinon la plus haute dans la liste
+        scored.sort((a, b) => (Number(b.sys) - Number(a.sys)) || (a.y - b.y));
+        const best = scored[0];
+        const abs = new URL(best.href, location.origin).toString();
+        return { url: abs, preview: best.txt, isSystem: best.sys };
+      } catch (e) { return { error: e.message }; }
+    })()`;
+    const r = await c.send('Runtime.evaluate', { expression: expr, returnByValue: true }, sessionId);
+    await c.send('Target.detachFromTarget', { sessionId }).catch(() => {});
+    const v = r && r.result && r.result.value;
+    if (!v) throw new Error('réponse illisible');
+    if (v.error) throw new Error(v.error);
+    if (!v.url) throw new Error('URL non trouvée');
+    log(`${pcode(p)} : conversation de blocage trouvée (${v.isSystem ? 'système' : 'autre'}) — ${v.url}`, 'success');
+    return v.url;
+  } finally {
+    c.close();
+  }
+}
+
+// 2.9.92 : orchestration complète d'un recours — ouvre le profil (recours only), trouve la conv de blocage
+// si l'URL n'est pas déjà connue, navigue vers la conv, puis pré-remplit le formulaire. Fire-and-forget.
+async function runRecoursFlow(id) {
+  const p = findProfile(id);
+  if (!p) throw new Error('Profil introuvable');
+  // 1) Ouvre le profil si fermé — démarre sur /inbox par défaut (on y cherchera la conv si besoin)
+  if (!(await portAlive(portOf(p)))) {
+    const openUrl = p.currentRecoursUrl || 'https://www.vinted.fr/inbox';
+    const res = await openProfile(id, { recoursOnly: true, url: openUrl });
+    if (!res.ok) throw new Error(res.error || 'Ouverture impossible');
+    await sleep(15000); // laisse la page charger entièrement
+  }
+  // 2) Si on n'a pas l'URL de la conv, on la cherche dans l'inbox
+  if (!p.currentRecoursUrl) {
+    log(`${pcode(p)} : recherche de la conv de blocage dans /inbox…`, 'info');
+    try {
+      const url = await findBlockingConvUrl(id);
+      p.currentRecoursUrl = url;
+      save(); broadcast();
+      // 3) Navigue vers la conv trouvée
+      const c = await CDP.forPort(portOf(p));
+      try {
+        const { targetInfos } = await c.send('Target.getTargets');
+        const t = targetInfos.find((x) => x.type === 'page' && /vinted\./i.test(x.url || ''));
+        if (t) {
+          const { sessionId } = await c.send('Target.attachToTarget', { targetId: t.targetId, flatten: true });
+          await c.send('Page.navigate', { url }, sessionId).catch(() => {});
+          await c.send('Target.detachFromTarget', { sessionId }).catch(() => {});
+          await sleep(7000);
+        }
+      } finally { c.close(); }
+    } catch (e) {
+      log(`${pcode(p)} : conv de blocage non trouvée (${e.message}) — rédige à la main depuis l'inbox`, 'warn');
+      return;
+    }
+  }
+  // 4) Pré-remplit (clique Faire appel, sélectionne le motif, colle le texte)
+  await sleep(2000);
+  await prefillRecours(id).catch((e) => log(`${pcode(p)} : pré-remplissage impossible (${e.message}) — rédige à la main`, 'warn'));
+}
+
 // 2.9.90/91 : pré-remplissage du formulaire « Faire appel » de Vinted.
 // Priorité au texte custom poussé par le SaaS (currentRecoursText, personnalisé par compte) sur le template global.
 // Si on est sur une conv Vinted (/inbox/{uuid}) et que le bouton « Faire appel » n'a pas encore été cliqué,
@@ -2407,14 +2520,11 @@ function syncBannedFromSaas(bannedIds, unbannedIds, recoursToSend) {
         p.recoursRequestedAt = requestedAt;
         p.recoursHandledAt = new Date().toISOString();
         changed++;
-        log(`${pcode(p)} ${p.name} : demande de recours reçue du site — ouverture du profil en cours`, 'info');
-        notify('Recours à envoyer', `${pcode(p)} ${p.name} : GB Browser ouvre la conversation Vinted`);
-        // Lance le profil en mode recours avec l'URL exacte de la conv. Fire-and-forget.
-        setTimeout(() => {
-          openProfile(p.id, { recoursOnly: true, url: p.currentRecoursUrl || undefined })
-            .then((res) => { if (!res.ok) log(`${pcode(p)} : ouverture recours impossible — ${res.error}`, 'error'); })
-            .catch((e) => log(`${pcode(p)} : erreur ouverture recours — ${e.message}`, 'error'));
-        }, 500);
+        const hasUrl = !!p.currentRecoursUrl;
+        log(`${pcode(p)} ${p.name} : demande de recours reçue du site — ${hasUrl ? 'ouverture du profil' : 'recherche automatique de la conv de blocage'}`, 'info');
+        notify('Recours à envoyer', `${pcode(p)} ${p.name} : GB Browser ${hasUrl ? 'ouvre la conversation Vinted' : 'cherche la conv de blocage dans l\'inbox'}`);
+        // Lance le flow. Si pas d'URL, on ouvre /inbox, on cherche la conv de blocage, on y navigue, puis on pré-remplit.
+        setTimeout(() => runRecoursFlow(p.id).catch((e) => log(`${pcode(p)} : erreur flow recours — ${e.message}`, 'error')), 500);
       }
     }
   }
@@ -3645,18 +3755,26 @@ function setupIPC() {
     return { ok: true };
   });
 
-  // profile:sendRecours → ouvre le profil banni en mode recours only, avec la page de contestation Vinted pré-remplie.
-  // L'utilisateur valide et envoie lui-même : on ne clique jamais « Envoyer » à sa place (un seul recours par compte).
+  // profile:sendRecours → lance le flow recours complet : ouvre le profil, trouve la conv si besoin,
+  // pré-remplit le formulaire. L'utilisateur valide et envoie lui-même : on ne clique jamais « Envoyer » à sa place.
   handle('profile:sendRecours', async (id) => {
     const p = findProfile(id); if (!p) return { ok: false, error: 'Profil introuvable' };
     if (!p.banned) return { ok: false, error: 'Ce profil n’est pas marqué comme banni' };
-    const r = await openProfile(id, { recoursOnly: true });
-    if (!r.ok) return r;
-    log(`${pcode(p)} ${p.name} : profil ouvert en mode recours — pré-remplis, relis, puis clique Envoyer`, 'info');
-    // Tentative de pré-remplissage après ouverture (texte du template + motif « Autre »).
-    // Se fait silencieusement via CDP. Si ça échoue, l'utilisateur rédige lui-même : le template est dans Paramètres.
-    setTimeout(() => prefillRecours(id).catch((e) => log(`${pcode(p)} : pré-remplissage impossible (${e.message}) — rédige à la main`, 'warn')), 15000);
+    log(`${pcode(p)} ${p.name} : flow recours lancé — relis et clique Envoyer`, 'info');
+    // 2.9.92 : runRecoursFlow gère tout (ouverture, recherche de la conv de blocage si pas d'URL, pré-remplissage).
+    setTimeout(() => runRecoursFlow(id).catch((e) => log(`${pcode(p)} : erreur flow recours — ${e.message}`, 'error')), 500);
     return { ok: true };
+  });
+
+  // 2.9.92 : profile:findBlockingConv → bouton UI qui lance la recherche manuellement.
+  // Utile si le compte n'est pas banni mais que l'utilisateur veut quand même voir où est la conv.
+  handle('profile:findBlockingConv', async (id) => {
+    try {
+      const url = await findBlockingConvUrl(id);
+      const p = findProfile(id);
+      if (p) { p.currentRecoursUrl = url; save(); broadcast(); }
+      return { ok: true, url };
+    } catch (e) { return { ok: false, error: e.message }; }
   });
 
   // profile:prefillRecours → relancer le pré-remplissage (utile si l'utilisateur a navigué vers le formulaire après l'ouverture)
