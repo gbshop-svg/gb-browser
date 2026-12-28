@@ -1,0 +1,28 @@
+# Teste GB Browser sur un vrai Windows et fabrique un installateur d'essai.
+# Ne publie aucune Release : les PC déjà installés ne se mettent pas à jour.
+name: Test Windows
+on:
+  push:
+    branches: ['perf/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm install
+      - run: node test/cdp.js
+      - run: npx electron test/smoke.js
+      - run: node test/winicon.js
+      - run: npx electron-builder --win nsis --publish never
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GB-Browser-essai-windows
+          path: dist/GB-Browser-Setup-*.exe
+          retention-days: 14
