@@ -232,10 +232,28 @@ function publicState() {
     version: app.getVersion(),
   };
 }
-let bcTimer = null;
+// 2.9.94 (Raphaël : « ça bug de ouf genre, améliore tout ça ») — anti-lag :
+// on throttle les refresh d'UI à 200 ms au lieu de 30 ms (gain : /7 sur la fréquence des send),
+// et on garde une version sérialisée du dernier state envoyé pour sauter les updates identiques
+// (très fréquent quand plusieurs save() se succèdent sans rien changer de visible).
+let bcTimer = null, lastStateHash = '';
 const broadcast = () => {
   if (bcTimer) return;
-  bcTimer = setTimeout(() => { bcTimer = null; send('gb:state', publicState()); }, 30);
+  bcTimer = setTimeout(() => {
+    bcTimer = null;
+    const s = publicState();
+    const j = JSON.stringify(s);
+    if (j === lastStateHash) return; // aucun changement visible → on évite un rerender inutile
+    lastStateHash = j;
+    send('gb:state', s);
+  }, 200);
+};
+// Broadcast immédiat pour les gestes utilisateur (clic Ouvrir/Fermer) — pas de throttle.
+const broadcastNow = () => {
+  if (bcTimer) { clearTimeout(bcTimer); bcTimer = null; }
+  const s = publicState();
+  lastStateHash = JSON.stringify(s);
+  send('gb:state', s);
 };
 
 // ── Détection des profils ouverts ─────────────────────
@@ -2479,6 +2497,11 @@ async function gbPush(manual = false) {
     if (manual) log(`Groupe Barbaray : ${j.received} compte(s) envoyé(s) au site`, 'success');
     // 2.9.90/91 : le site renvoie la liste des comptes bannis à vie, les réhabilités,
     // et les recours à déclencher sur le VPS (bouton « Envoyer depuis VPS » dans le SaaS).
+    // 2.9.94 : on trace explicitement ce qu'on reçoit (ou ce qui manque) pour qu'un déploiement
+    // SaaS pas à jour soit visible dans le Journal GB Browser, pas silencieux.
+    const hasBannedField = Object.prototype.hasOwnProperty.call(j, 'bannedIds');
+    if (!hasBannedField && manual) log(`Groupe Barbaray : réponse sans champ bannedIds — le site n'est pas à jour (redéploie)`, 'warn');
+    if (Array.isArray(j.bannedIds) && j.bannedIds.length) log(`Groupe Barbaray : ${j.bannedIds.length} compte(s) banni(s) à vie signalé(s) par le site`, 'info');
     syncBannedFromSaas(j.bannedIds || [], j.unbannedIds || [], j.recoursToSend || []);
   } catch (e) {
     const changed = gbLinkState.ok !== false;
@@ -3534,10 +3557,18 @@ async function dotbOverview() {
 }
 
 // ── API DotB ──────────────────────────────────────────
+// 2.9.94 — DotB : quand on tape 429 (« Trop de requêtes, limite 60/min »), on gelait rien
+// et on continuait à bombarder l'API, ce qui saturait aussi l'event loop GB Browser et faisait ramer l'UI.
+// Maintenant on garde un petit cooldown : à partir de la minute de 429, tous les appels DotB
+// retournent 429 instantanément pendant 60 s (pas de requête réseau). Le temps que le quota se refasse.
+let dotbCooldownUntil = 0;
 function dotbFetch(method, endpoint, body = null) {
   return new Promise((resolve) => {
     const token = store.settings.dotbToken;
     if (!token) return resolve({ error: true, message: 'NO_TOKEN' });
+    if (Date.now() < dotbCooldownUntil) {
+      return resolve({ error: true, status: 429, data: null, message: `DotB en cooldown (${Math.round((dotbCooldownUntil - Date.now()) / 1000)} s restantes)` });
+    }
     const req = net.request({ url: DOTB_API + endpoint, method });
     req.setHeader('Authorization', `Bearer ${token}`);
     req.setHeader('Accept', 'application/json');
@@ -3548,6 +3579,8 @@ function dotbFetch(method, endpoint, body = null) {
       res.on('end', () => {
         let parsed = data;
         try { parsed = JSON.parse(data); } catch {}
+        // Rate limit : on gèle les appels DotB pendant 60 s
+        if (res.statusCode === 429) dotbCooldownUntil = Date.now() + 60_000;
         resolve({ error: res.statusCode >= 400, status: res.statusCode, data: parsed });
       });
     });
