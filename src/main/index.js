@@ -83,6 +83,17 @@ const DEFAULT_SETTINGS = {
   pubAlert: { normal: 40, fragile: 15 },
   autoPrudence: true,
   autoWarm: { from: 9, to: 21 },
+  // 2.9.90 : page de contestation Vinted + modèle de recours modifiable par l'utilisateur dans Paramètres.
+  // Chaque compte n'a droit qu'à UN SEUL recours : flow semi-auto = GB Browser pré-remplit, l'utilisateur relit et envoie.
+  recoursUrl: 'https://www.vinted.fr/help/customer-support',
+  recoursTemplate:
+    'Bonjour,\n\n' +
+    'Je conteste la suspension définitive de mon compte.\n\n' +
+    "Je n'ai jamais effectué d'activité frauduleuse sur votre plateforme. Je vends uniquement " +
+    'des articles de seconde main (vêtements neufs ou peu portés) que je possède personnellement ' +
+    "ou que j'acquiers légalement en vide-grenier, braderies et chez des particuliers.\n\n" +
+    "Je vous demande de reconsidérer cette décision et de me permettre l'accès à mon compte.\n\n" +
+    'Cordialement.',
 };
 
 function newProfileObj(num, data = {}, dir) {
@@ -106,6 +117,15 @@ function newProfileObj(num, data = {}, dir) {
     createdAt: new Date().toISOString(),
     lastOpened: null,
     sync: null, // 22/12 : état de synchronisation ({ syncId, syncCode, rev, state, ... }) — null tant que non poussé
+    // 2.9.90 : ban à vie + recours (28/12, Raphaël : « que ça supprime pas automatiquement tu vois »)
+    // Un profil banni ne se relance JAMAIS automatiquement (économie RAM Windows), reste visible avec badge rouge,
+    // bouton « Envoyer le recours » qui lance le profil en mode recours only (pas DotB, pas warm).
+    banned: !!data.banned,                     // vrai = compte Vinted banni à vie, ne se relance pas
+    banReason: data.banReason || null,         // motif (ex: "activité frauduleuse")
+    banDate: data.banDate || null,             // date du ban (iso)
+    banSource: data.banSource || null,         // 'saas' (auto via /api/gb/accounts) ou 'manual' (bouton dans l'UI)
+    recoursStatus: data.recoursStatus || null, // null | 'pending' | 'sent' | 'rejected' | 'accepted'
+    recoursSentAt: data.recoursSentAt || null, // date d'envoi du recours
   };
 }
 
@@ -560,10 +580,86 @@ const noDotbSessions = new Set(); // profils ouverts par le warm : sans DotB (si
 // 2.9.45 : petit message dans le journal pendant l'attente entre deux lancements
 function busyNote(msg) { try { log(msg, 'info'); } catch {} }
 
-async function openProfile(id, { force = false, url = null, headless = false, noDotb = false } = {}) {
+// 2.9.90 : pré-remplissage du formulaire de recours Vinted après ouverture en mode recours only.
+// On attend que l'utilisateur ait navigué jusqu'au formulaire (ou on y est déjà), puis on insère le template.
+// Jamais d'envoi automatique — l'utilisateur relit et clique Envoyer lui-même (un seul recours par compte).
+async function prefillRecours(id) {
+  const p = findProfile(id);
+  if (!p || !(await portAlive(portOf(p)))) throw new Error('Profil fermé');
+  const template = (store.settings.recoursTemplate || '').trim();
+  if (!template) throw new Error('Template de recours vide (Paramètres)');
+  const c = await CDP.forPort(portOf(p));
+  try {
+    const { targetInfos } = await c.send('Target.getTargets');
+    const pages = targetInfos.filter((t) => t.type === 'page' && /vinted\./i.test(t.url || ''));
+    if (!pages.length) throw new Error('Aucun onglet Vinted ouvert');
+    const target = pages[0];
+    const { sessionId } = await c.send('Target.attachToTarget', { targetId: target.targetId, flatten: true });
+    // Script : cherche le textarea le plus grand, pré-remplit avec le template, sélectionne « Autre » si un select est présent.
+    // Marche sur le formulaire de support Vinted et les variantes récentes. Idempotent : ne touche pas si déjà rempli.
+    const expr = `(() => {
+      try {
+        const tpl = ${JSON.stringify(template)};
+        // 1) Textarea : on prend le plus grand et le plus visible
+        const areas = [...document.querySelectorAll('textarea')].filter((t) => {
+          const r = t.getBoundingClientRect();
+          return r.width > 100 && r.height > 50 && getComputedStyle(t).display !== 'none';
+        });
+        let filled = false;
+        if (areas.length) {
+          const ta = areas.sort((a, b) => (b.offsetHeight * b.offsetWidth) - (a.offsetHeight * a.offsetWidth))[0];
+          if (!ta.value || ta.value.length < 20) {
+            // Utilise le setter natif pour déclencher React / Vue
+            const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+            setter.call(ta, tpl);
+            ta.dispatchEvent(new Event('input', { bubbles: true }));
+            ta.dispatchEvent(new Event('change', { bubbles: true }));
+            filled = true;
+          }
+        }
+        // 2) Select « motif » : essaie de choisir « Autre » si présent
+        let motif = false;
+        const selects = [...document.querySelectorAll('select')];
+        for (const s of selects) {
+          const opt = [...s.options].find((o) => /autre|other|sonstige/i.test(o.text));
+          if (opt && s.value !== opt.value) {
+            s.value = opt.value;
+            s.dispatchEvent(new Event('change', { bubbles: true }));
+            motif = true;
+            break;
+          }
+        }
+        return { filled, motif, areas: areas.length, selects: selects.length };
+      } catch (e) { return { error: e.message }; }
+    })()`;
+    const r = await c.send('Runtime.evaluate', { expression: expr, returnByValue: true }, sessionId);
+    await c.send('Target.detachFromTarget', { sessionId }).catch(() => {});
+    const v = r && r.result && r.result.value;
+    if (v && v.error) throw new Error(v.error);
+    if (v && v.filled) log(`${pcode(p)} : recours pré-rempli (template + ${v.motif ? 'motif « Autre »' : 'pas de motif à régler'}) — relis et clique Envoyer`, 'success');
+    else log(`${pcode(p)} : aucun formulaire de recours détecté sur cet onglet — navigue vers la page de contestation puis ré-essaie`, 'warn');
+    return v;
+  } finally {
+    c.close();
+  }
+}
+
+async function openProfile(id, { force = false, url = null, headless = false, noDotb = false, recoursOnly = false } = {}) {
   const p = findProfile(id);
   if (!p) return { ok: false, error: 'Profil introuvable' };
   if (!force && (openSet.has(id) || launching.has(id))) return { ok: true };
+  // 2.9.90 : un profil banni à vie ne se lance QUE pour envoyer son recours (ni auto-restart, ni warm, ni DotB).
+  // L'utilisateur voit le badge rouge « Recours à faire » et clique lui-même le bouton d'envoi.
+  if (p.banned && !recoursOnly) {
+    log(`${pcode(p)} : profil banni à vie — lancement ignoré (clique « Envoyer le recours » pour ouvrir en mode recours)`, 'warn');
+    return { ok: false, error: 'Profil banni à vie — ouvrir en mode recours seulement' };
+  }
+  // En mode recours : pas de DotB, ouverture sur la page de contestation Vinted, puis pré-remplissage.
+  if (recoursOnly) {
+    noDotb = true;
+    noDotbSessions.add(id);
+    url = url || store.settings.recoursUrl || 'https://www.vinted.fr/help/customer-support';
+  }
 
   const b = browserFor(p);
   if (!b) {
@@ -796,6 +892,8 @@ async function afterLaunch(id, pages, geo) {
 async function runDotbAuto(id, { force = false } = {}) {
   const p = findProfile(id);
   if (!p || !(await portAlive(portOf(p)))) return { ok: false, error: 'Profil fermé' };
+  // 2.9.90 : DotB ne démarre jamais sur un profil banni (mode recours only)
+  if (p.banned) return { ok: false, error: 'Profil banni à vie — DotB désactivé' };
   // 2.9.53 (Raphaël : « la prudence ne doit pas empêcher DotB de se lancer ») — en prudence, DotB démarre quand même
   // (pont + commandes + Smart Agent) ; seuls les messages aux likes restent coupés. Les publications, elles, sont
   // bloquées côté GB SHOP pendant la pause.
@@ -860,6 +958,8 @@ async function onProfileGone(id) {
   lastExit.delete(id);
   if (!crashed) return; // fermé à la main dans Brave
   log(`${pcode(p)} ${p.name} : Brave a planté`, 'error');
+  // 2.9.90 : un profil banni ne se relance jamais, même en keepAlive
+  if (p.banned) { log(`${pcode(p)} : profil banni à vie — pas de relance automatique après plantage`, 'warn'); return; }
   if (!p.keepAlive) { notify('Profil planté', `${pcode(p)} ${p.name} s’est fermé de façon inattendue.`); return; }
   const recent = (crashLog.get(id) || []).filter((t) => Date.now() - t < 15 * 60e3);
   if (recent.length >= 5) {
@@ -993,7 +1093,8 @@ async function warmProfile(id, { intensity: forced, closeAfter = false, focus = 
     if (!wasOpen && focus !== 'creation' && (closeAfter || p.keepAlive || p.dotbAuto)) { // création de compte : on laisse Vinted ouvert
       await closeProfile(id, { quiet: true, keepInList: nightNow }); // la nuit : il doit rouvrir à 07h
       noDotbSessions.delete(id);
-      if ((p.keepAlive || p.dotbAuto) && !nightNow) { await sleep(3000); openProfile(id).catch(() => {}); }
+      // 2.9.90 : si le compte a été marqué banni entre temps, on ne rouvre pas
+      if ((p.keepAlive || p.dotbAuto) && !nightNow && !p.banned) { await sleep(3000); openProfile(id).catch(() => {}); }
     }
   }
 }
@@ -1059,7 +1160,10 @@ async function reopenAfterBoot() {
   }
   // 2.9.23 : le profil Sourcing (vérif des prix SHEIN) d'abord, tout de suite
   { const sp = sourcingProfile(); if (sp && !openSet.has(sp.id) && !launching.has(sp.id) && store.settings.sourcingDay !== false) { await openProfile(sp.id, { url: 'https://fr.shein.com/' }).catch(() => {}); await sleep(10000); } }
-  const ids = (store.keepOpen || []).filter((id) => findProfile(id) && !findProfile(id).sourcing);
+  // 2.9.90 : on skippe silencieusement les profils bannis au démarrage (économie RAM, pas de log d'erreur)
+  const ids = (store.keepOpen || []).filter((id) => { const p = findProfile(id); return p && !p.sourcing && !p.banned; });
+  const bannedSkipped = (store.keepOpen || []).filter((id) => { const p = findProfile(id); return p && p.banned; }).length;
+  if (bannedSkipped) log(`Lancement de GB : ${bannedSkipped} profil(s) banni(s) non relancés (recours à faire)`, 'warn');
   if (!ids.length) return;
   log(`Lancement de GB : réouverture de ${ids.length} profil(s)`, 'info');
   for (const id of ids) {
@@ -2191,6 +2295,10 @@ async function gbPush(manual = false) {
     if (!res.ok) throw new Error(res.status === 401 ? 'Clé refusée par le site' : j.error || `Erreur ${res.status}`);
     gbLinkState = { ok: true, at: new Date().toISOString(), error: null };
     if (manual) log(`Groupe Barbaray : ${j.received} compte(s) envoyé(s) au site`, 'success');
+    // 2.9.90 : le site renvoie la liste des comptes bannis à vie (permanent: true côté SaaS)
+    // et la liste des réhabilités (pour annuler un ban si Vinted a accepté le recours).
+    // bannedIds / unbannedIds : tableaux de dotbAccountId (strings).
+    syncBannedFromSaas(j.bannedIds || [], j.unbannedIds || []);
   } catch (e) {
     const changed = gbLinkState.ok !== false;
     gbLinkState = { ok: false, at: new Date().toISOString(), error: e.message };
@@ -2198,6 +2306,45 @@ async function gbPush(manual = false) {
   }
   broadcast();
   return gbLinkState;
+}
+
+// ── 2.9.90 : synchronisation des bans à vie depuis le site ──
+// Le site identifie les comptes bannis (permanent: true dans l'historique des blocages ou bouton « Compte banni »)
+// et nous envoie leurs dotbAccountId. On marque les profils liés, on ferme ceux qui tournent encore,
+// et on les sort de keepOpen pour qu'ils ne redémarrent pas au prochain lancement.
+function syncBannedFromSaas(bannedIds, unbannedIds) {
+  if (!Array.isArray(bannedIds) && !Array.isArray(unbannedIds)) return;
+  const bannedSet = new Set((bannedIds || []).map(String));
+  const unbannedSet = new Set((unbannedIds || []).map(String));
+  let changed = 0;
+  for (const p of store.profiles) {
+    const dotbId = p.dotbAccountId ? String(p.dotbAccountId) : null;
+    // Ban : marquer, fermer, sortir de keepOpen
+    if (dotbId && bannedSet.has(dotbId) && !p.banned) {
+      p.banned = true;
+      p.banDate = new Date().toISOString();
+      p.banSource = 'saas';
+      p.recoursStatus = p.recoursStatus || 'pending';
+      changed++;
+      log(`${pcode(p)} ${p.name} : marqué « banni à vie » par le site — recours à envoyer`, 'warn');
+      notify('Compte banni à vie', `${pcode(p)} ${p.name} : recours à envoyer`);
+      // Ferme si ouvert
+      if (openSet.has(p.id) || launching.has(p.id)) {
+        closeProfile(p.id, { quiet: true }).catch(() => {});
+      }
+      // Sort de keepOpen pour qu'il ne redémarre pas au prochain boot
+      store.keepOpen = (store.keepOpen || []).filter((x) => x !== p.id);
+    }
+    // Réhabilitation (ex: recours accepté) : annule le ban, permet la relance
+    if (dotbId && unbannedSet.has(dotbId) && p.banned && p.banSource === 'saas') {
+      p.banned = false;
+      p.recoursStatus = 'accepted';
+      changed++;
+      log(`${pcode(p)} ${p.name} : réhabilité par le site — profil réactivé`, 'success');
+      notify('Compte réhabilité', `${pcode(p)} ${p.name} : recours accepté`);
+    }
+  }
+  if (changed) { save(); broadcast(); }
 }
 
 // ── Liaison automatique profil ↔ compte DotB : même pseudo Vinted (ou nom du profil = pseudo) ──
@@ -3367,6 +3514,84 @@ function setupIPC() {
     return { ok: errors.length === 0, count: ids.length, errors };
   });
   handle('profile:close', async (ids) => { await Promise.all(ids.map((id) => closeProfile(id))); return true; });
+
+  // ── 2.9.90 : ban à vie + recours (actions UI) ──
+  // profile:markBanned → marquage manuel (bouton « Compte banni » dans l'UI) ; source = 'manual'
+  handle('profile:markBanned', (id, data = {}) => {
+    const p = findProfile(id); if (!p) return { ok: false, error: 'Profil introuvable' };
+    if (p.banned) return { ok: true, already: true };
+    p.banned = true;
+    p.banDate = new Date().toISOString();
+    p.banReason = data.reason || null;
+    p.banSource = 'manual';
+    p.recoursStatus = p.recoursStatus || 'pending';
+    // Ferme le profil s'il tourne et le sort de keepOpen (économie RAM)
+    if (openSet.has(id) || launching.has(id)) closeProfile(id, { quiet: true }).catch(() => {});
+    store.keepOpen = (store.keepOpen || []).filter((x) => x !== id);
+    save(); broadcast();
+    log(`${pcode(p)} ${p.name} : marqué « banni à vie » manuellement — recours à envoyer`, 'warn');
+    return { ok: true };
+  });
+
+  // profile:unmarkBanned → annulation (erreur de marquage, ou recours accepté par l'utilisateur)
+  handle('profile:unmarkBanned', (id) => {
+    const p = findProfile(id); if (!p) return { ok: false, error: 'Profil introuvable' };
+    if (!p.banned) return { ok: true, already: true };
+    p.banned = false;
+    p.banDate = null;
+    p.banReason = null;
+    p.banSource = null;
+    p.recoursStatus = null;
+    p.recoursSentAt = null;
+    save(); broadcast();
+    log(`${pcode(p)} ${p.name} : ban annulé — profil réactivé`, 'info');
+    return { ok: true };
+  });
+
+  // profile:sendRecours → ouvre le profil banni en mode recours only, avec la page de contestation Vinted pré-remplie.
+  // L'utilisateur valide et envoie lui-même : on ne clique jamais « Envoyer » à sa place (un seul recours par compte).
+  handle('profile:sendRecours', async (id) => {
+    const p = findProfile(id); if (!p) return { ok: false, error: 'Profil introuvable' };
+    if (!p.banned) return { ok: false, error: 'Ce profil n’est pas marqué comme banni' };
+    const r = await openProfile(id, { recoursOnly: true });
+    if (!r.ok) return r;
+    log(`${pcode(p)} ${p.name} : profil ouvert en mode recours — pré-remplis, relis, puis clique Envoyer`, 'info');
+    // Tentative de pré-remplissage après ouverture (texte du template + motif « Autre »).
+    // Se fait silencieusement via CDP. Si ça échoue, l'utilisateur rédige lui-même : le template est dans Paramètres.
+    setTimeout(() => prefillRecours(id).catch((e) => log(`${pcode(p)} : pré-remplissage impossible (${e.message}) — rédige à la main`, 'warn')), 15000);
+    return { ok: true };
+  });
+
+  // profile:prefillRecours → relancer le pré-remplissage (utile si l'utilisateur a navigué vers le formulaire après l'ouverture)
+  handle('profile:prefillRecours', async (id) => {
+    try { const v = await prefillRecours(id); return { ok: true, result: v }; }
+    catch (e) { return { ok: false, error: e.message }; }
+  });
+
+  // profile:markRecoursSent → l'utilisateur confirme qu'il a cliqué Envoyer sur Vinted.
+  // Le profil reste banni mais passe en recoursStatus 'sent' ; il sera réhabilité par le site si Vinted accepte.
+  handle('profile:markRecoursSent', (id) => {
+    const p = findProfile(id); if (!p) return { ok: false, error: 'Profil introuvable' };
+    if (!p.banned) return { ok: false, error: 'Profil non banni' };
+    p.recoursStatus = 'sent';
+    p.recoursSentAt = new Date().toISOString();
+    // Ferme le profil : le recours est envoyé, pas besoin de garder la fenêtre ouverte
+    if (openSet.has(id)) closeProfile(id, { quiet: true }).catch(() => {});
+    save(); broadcast();
+    log(`${pcode(p)} ${p.name} : recours marqué comme envoyé — en attente de la réponse de Vinted`, 'success');
+    return { ok: true };
+  });
+
+  // profile:markRecoursRejected → l'utilisateur apprend que Vinted a refusé le recours.
+  // Le profil reste banni définitivement ; on peut le désactiver complètement de l'UI.
+  handle('profile:markRecoursRejected', (id) => {
+    const p = findProfile(id); if (!p) return { ok: false, error: 'Profil introuvable' };
+    p.recoursStatus = 'rejected';
+    save(); broadcast();
+    log(`${pcode(p)} ${p.name} : recours refusé par Vinted — compte perdu`, 'error');
+    return { ok: true };
+  });
+
   // 2.9.11 : « Afficher » — remet la fenêtre du profil au premier plan (plus besoin de la chercher)
   handle('profile:show', async (id) => {
     const p = findProfile(id);
@@ -3725,7 +3950,7 @@ function setupIPC() {
 
   // Paramètres
   handle('settings:save', (data = {}) => {
-    const allowed = ['browserPath', 'browserEngine', 'profilesDir', 'startUrl', 'gbUrl', 'theme', 'dotbToken', 'proxyTimeout', 'warmIntensity', 'warmPaused', 'closeWelcome', 'scalencyDir', 'startUrls', 'fpEnabled', 'notify', 'ecoRam', 'autoWarm', 'allow3pCookies', 'autoPrudence', 'memorySaver', 'autoUpdate', 'morningCheck', 'pubAlert', 'gbKey', 'vintedIcon', 'shieldsOffVinted', 'autoStart', 'nightlyRestart', 'shieldsOffAll', 'nightShein', 'autoRaise', 'dotbRange', 'nightWarm', 'sourcingEdge'];
+    const allowed = ['browserPath', 'browserEngine', 'profilesDir', 'startUrl', 'gbUrl', 'theme', 'dotbToken', 'proxyTimeout', 'warmIntensity', 'warmPaused', 'closeWelcome', 'scalencyDir', 'startUrls', 'fpEnabled', 'notify', 'ecoRam', 'autoWarm', 'allow3pCookies', 'autoPrudence', 'memorySaver', 'autoUpdate', 'morningCheck', 'pubAlert', 'gbKey', 'vintedIcon', 'shieldsOffVinted', 'autoStart', 'nightlyRestart', 'shieldsOffAll', 'nightShein', 'autoRaise', 'dotbRange', 'nightWarm', 'sourcingEdge', 'recoursUrl', 'recoursTemplate'];
     for (const k of allowed) if (k in data) store.settings[k] = data[k];
     if ('profilesDir' in data) {
       store.settings.profilesDir = data.profilesDir || DEFAULT_PROFILES_DIR;
