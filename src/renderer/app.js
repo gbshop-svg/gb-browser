@@ -1612,6 +1612,11 @@ const ACTIONS = {
       startDotb,
       { label: 'Fiche du compte', icon: 'shield', run: () => sheetModal(p) },
       { label: 'Modifier le profil', icon: 'edit', run: () => profileModal(p) },
+      // 2.9.93 : « Marquer banni à vie » remonte au niveau principal (Raphaël : « y a tellement de truc »).
+      // Plus besoin de passer par « Plus d'options… » pour désactiver un compte perdu.
+      p.banned
+        ? { label: 'Envoyer le recours', icon: 'alert', run: () => actions['send-recours']({ dataset: { id: p.id } }) }
+        : { label: 'Marquer banni à vie', icon: 'alert', run: () => actions['mark-banned']({ dataset: { id: p.id } }) },
       { label: 'Plus d’options…', icon: 'dots', run: () => setTimeout(() => openMenu(el, more), 0) },
       '-',
       { label: 'Supprimer', icon: 'trash', danger: true, run: () => {

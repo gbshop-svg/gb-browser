@@ -2147,6 +2147,9 @@ async function stopDotbAuto(id) {
 
 // Bandeau de restriction affiché par Vinted + statistiques (vues) du dressing
 const BANNER_RE = /(ton|votre) compte.{0,60}(restreint|limit[ée]|suspendu|bloqu[ée])|(restreint|limit[ée]|suspendu).{0,40}(ton|votre) compte|account.{0,40}(restricted|suspended|limited)/i;
+// 2.9.93 : détection des bans DÉFINITIFS (différent d'une restriction temporaire). Mots-clés séparés
+// pour ne pas marquer banni à vie un compte juste restreint. Déclenche l'auto-marquage banned.
+const BAN_PERMANENT_RE = /(bloqu[ée]|suspendu|d[ée]sactiv[ée]).{0,40}(d[ée]finitiv|permanent|a vie)|(d[ée]finitiv|permanent).{0,40}(bloqu[ée]|suspendu|d[ée]sactiv[ée])|activit[ée] frauduleuse|permanently (suspended|blocked|banned)|account (has been )?(permanently|definitively) (suspended|blocked|banned|disabled)/i;
 async function vintedPageCheck(p, c, sessionId, user) {
   const r = await c.send('Runtime.evaluate', { expression: `(() => { const t = (document.body && document.body.innerText || '').slice(0, 8000); const m = t.match(${BANNER_RE}); return m ? t.slice(Math.max(0, m.index - 80), m.index + 220) : ''; })()`, returnByValue: true }, sessionId, 10000).catch(() => null);
   const banner = r && r.result && r.result.value;
@@ -2158,6 +2161,22 @@ async function vintedPageCheck(p, c, sessionId, user) {
     const last = [...(p.restrictions || [])].sort((a, b) => Date.parse(b.at) - Date.parse(a.at))[0];
     if (last && !last.liftedAt) { last.liftedAt = new Date().toISOString(); log(`${pcode(p)} : restriction Vinted levée`, 'success'); }
     save(); broadcast();
+  }
+  // 2.9.93 — Auto-détection du ban définitif : si la bannière contient les mots-clés "définitivement",
+  // "permanent", "activité frauduleuse", on marque banned automatiquement (sans attendre un clic manuel
+  // ni la liste bannedIds du SaaS). Ne s'applique qu'à un compte qui n'est pas déjà banni.
+  if (banner && !p.banned && BAN_PERMANENT_RE.test(banner)) {
+    p.banned = true;
+    p.banDate = new Date().toISOString();
+    p.banSource = 'detected';
+    p.banReason = banner.slice(0, 160);
+    p.recoursStatus = 'pending';
+    store.keepOpen = (store.keepOpen || []).filter((x) => x !== p.id);
+    log(`${pcode(p)} ${p.name} : ban définitif détecté sur Vinted — profil désactivé, recours à envoyer`, 'warn');
+    notify('Compte banni à vie', `${pcode(p)} ${p.name} : recours à envoyer`);
+    save(); broadcast();
+    // Ferme le profil après un délai — on le laisse finir ce qu'il fait pour pas interrompre un check en cours
+    setTimeout(() => { if (openSet.has(p.id)) closeProfile(p.id, { quiet: true }).catch(() => {}); }, 5000);
   }
   // Vues du dressing (au plus toutes les 6 h)
   if (user && user.id && (!p.vstats || Date.now() - Date.parse(p.vstats.at) > 6 * 3600e3)) {
@@ -3649,7 +3668,34 @@ function setupIPC() {
   });
   handle('profile:setStatus', (ids, status) => {
     const changed = [];
-    for (const id of ids) { const p = findProfile(id); if (p) { p.status = status; changed.push(p); } }
+    for (const id of ids) {
+      const p = findProfile(id);
+      if (!p) continue;
+      const wasBanStatus = p.status === 'ban';
+      p.status = status;
+      changed.push(p);
+      // 2.9.93 (Raphaël : « je veux que ça mette assez automatiquement ») :
+      // le statut « Ban » applique directement tout le mode banni à vie (arrêt des relances,
+      // badge rouge, bouton recours). Sortir du statut « Ban » annule le ban si c'est nous qui l'avions posé.
+      if (status === 'ban' && !p.banned) {
+        p.banned = true;
+        p.banDate = new Date().toISOString();
+        p.banSource = 'status';
+        p.recoursStatus = p.recoursStatus || 'pending';
+        if (openSet.has(p.id) || launching.has(p.id)) closeProfile(p.id, { quiet: true }).catch(() => {});
+        store.keepOpen = (store.keepOpen || []).filter((x) => x !== p.id);
+        log(`${pcode(p)} ${p.name} : statut « Ban » posé — profil désactivé, recours à envoyer`, 'warn');
+      } else if (wasBanStatus && status !== 'ban' && p.banned && p.banSource === 'status') {
+        p.banned = false;
+        p.banDate = null;
+        p.banSource = null;
+        p.recoursStatus = null;
+        p.currentRecoursText = null;
+        p.currentRecoursUrl = null;
+        p.currentRecoursMotif = null;
+        log(`${pcode(p)} ${p.name} : statut « Ban » retiré — profil réactivé`, 'info');
+      }
+    }
     save(); broadcast();
     for (const p of changed) sync.schedulePush(p); // 22/12
     return true;
