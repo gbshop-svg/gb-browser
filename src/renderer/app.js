@@ -173,6 +173,35 @@ function isLight(d) {
   return t === 'light' || (t === 'system' && !d.settings.systemDark);
 }
 
+// Met à jour seulement ce qui a changé dans la page, au lieu de tout reconstruire
+// (la page ne clignote plus, le défilement reste fluide et un clic n'est plus perdu pendant une mise à jour).
+function morph(from, to) {
+  if (from.isEqualNode(to)) return;
+  if (from.nodeType !== to.nodeType || from.nodeName !== to.nodeName) { from.replaceWith(to.cloneNode(true)); return; }
+  if (from.nodeType !== 1) { if (from.nodeValue !== to.nodeValue) from.nodeValue = to.nodeValue; return; }
+  for (const a of [...from.attributes]) if (!to.hasAttribute(a.name)) from.removeAttribute(a.name);
+  for (const a of to.attributes) if (from.getAttribute(a.name) !== a.value) from.setAttribute(a.name, a.value);
+  morphChildren(from, to);
+}
+function morphChildren(from, to) {
+  const a = [...from.childNodes], b = [...to.childNodes];
+  for (let i = 0; i < b.length; i++) { if (i < a.length) morph(a[i], b[i]); else from.appendChild(b[i].cloneNode(true)); }
+  for (let i = b.length; i < a.length; i++) a[i].remove();
+}
+let drawnPage = null;
+function draw(main, html) {
+  if (drawnPage !== S.page) { drawnPage = S.page; main.innerHTML = html; return; }
+  const t = document.createElement('template');
+  t.innerHTML = html;
+  morphChildren(main, t.content);
+  // Champs : même valeur que dans une page neuve (les saisies en cours sont remises juste après par S.drafts)
+  $$('input, textarea', main).forEach((el) => {
+    if (el.type === 'checkbox' || el.type === 'radio') { if (el.checked !== el.defaultChecked) el.checked = el.defaultChecked; }
+    else if (el.value !== el.defaultValue) el.value = el.defaultValue;
+  });
+  $$('select', main).forEach((el) => { const i = [...el.options].findIndex((o) => o.defaultSelected); el.selectedIndex = Math.max(0, i); });
+}
+
 function render() {
   if (!S.data) return;
   const d = S.data;
@@ -206,12 +235,13 @@ function render() {
   const caret = focusId && 'selectionStart' in active ? active.selectionStart : null;
   const scrollers = $$('.table-scroll, .page-body', main).map((el) => el.scrollTop);
 
-  main.innerHTML = ({
+  draw(main, ({
     profiles: pageProfiles, proxies: pageProxies, dotb: pageDotb,
     extensions: pageExtensions, journal: pageJournal, settings: pageSettings,
     health: pageHealth, accounts: pageAccounts,
     sync: window.pageSync || pageProfiles, // 22/12 : page Synchronisation (sync-ui.js)
-  }[S.page] || pageProfiles)();
+    optim: window.pageOptim || pageProfiles, // page Optimisation (optim-ui.js)
+  }[S.page] || pageProfiles)());
 
   $$('.table-scroll, .page-body', main).forEach((el, i) => { if (scrollers[i]) el.scrollTop = scrollers[i]; });
   for (const [id, v] of Object.entries(S.drafts)) {
@@ -1836,6 +1866,7 @@ function goPage(page) {
   closeMenu();
   render();
   if (page === 'dotb') loadDotb((DOTB_TABS.find((t) => t.k === S.dotbTab) || DOTB_TABS[0]).ep);
+  if (page === 'optim' && window.openOptim) window.openOptim();
   if (page === 'health') { loadRam(); if (S.data.settings.hasDotbToken) loadDotb('/accounts'); }
 }
 setInterval(() => { if (S.page === 'health') loadRam(); if (S.page === 'accounts') render(); }, 30000);

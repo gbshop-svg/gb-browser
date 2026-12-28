@@ -12,6 +12,8 @@ app.on('web-contents-created', (_, wc) => wc.on('console-message', (_e, l, m) =>
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 app.whenReady().then(async () => {
   try {
+    // caches et cookies fictifs : t0 est ouvert, t9 est fermé
+    for (const t of ['t0', 't9']) for (const f of ['Default/Cache/x', 'Default/Network/Cookies', 'Default/Local Storage/y']) { const q = path.join(D, 'profiles', t, f); fs.mkdirSync(path.dirname(q), { recursive: true }); fs.writeFileSync(q, 'abc'); }
     await wait(9000);
     const win = BrowserWindow.getAllWindows()[0], js = (x) => win.webContents.executeJavaScript(`(async()=>{${x}})()`);
     const open = () => js("return (await gb.invoke('gb:state')).profiles.filter(p=>p.open).length");
@@ -22,10 +24,26 @@ app.whenReady().then(async () => {
     servers[4].closeAllConnections(); servers[4].close(); await wait(16000);
     assert.strictEqual(await open(), 4, 'fermeture réelle non détectée');
     // chaque page s'affiche ; le journal survit aux mises à jour
-    for (const pg of ['profiles', 'proxies', 'extensions', 'journal', 'settings', 'health', 'accounts', 'sync', 'dotb']) assert(await js(`goPage('${pg}'); return document.querySelector('#main').innerText.length > 20`), 'page ' + pg);
+    for (const pg of ['profiles', 'proxies', 'extensions', 'journal', 'settings', 'health', 'accounts', 'sync', 'dotb', 'optim']) assert(await js(`goPage('${pg}'); return document.querySelector('#main').innerText.length > 20`), 'page ' + pg);
     assert(await js("goPage('settings'); return !!document.querySelector('[data-k=lightMode]')"), 'réglage mode léger');
     await js("document.querySelector('[data-k=lightMode]').click()"); await wait(900);
     assert.strictEqual(await js("return S.data.settings.lightMode === true && S.data.logs.length > 0"), true, 'mode léger enregistré');
+    // page redessinée par morceaux = page neuve, sur chaque page et après changements
+    const same = `const m=document.querySelector('#main');const norm=(h)=>{const t=document.createElement('template');t.innerHTML=h;return t.innerHTML};`;
+    for (const pg of ['profiles', 'settings', 'health', 'journal', 'optim']) assert(await js(`${same} goPage('${pg}'); await new Promise(r=>setTimeout(r,1500)); S.search='Test 1'; S.healthSearch='1'; S.logFilter='error'; render(); S.search=''; S.healthSearch=''; S.logFilter='all'; render(); const a=m.innerHTML; drawnPage=null; render(); return a===m.innerHTML`), 'rendu partiel différent : ' + pg);
+    const t = await js(`goPage('profiles'); const full=()=>{drawnPage=null;render()}; const time=(f)=>{const t=performance.now();for(let i=0;i<60;i++){S.data.profiles[i%34].busy='x'+i;f();document.body.offsetHeight}return Math.round((performance.now()-t)/60*10)/10}; time(render); return {avant:time(full),apres:time(render)}`); console.log('ms par mise à jour de la page Profils :', t);
+    // puissance max puis annulation
+    const sys0 = await js("return (await gb.invoke('optim:status',{system:true})).system");
+    const mx = await js("return await gb.invoke('optim:max')"); console.log('max :', JSON.stringify(mx)); assert(mx.ok);
+    if (process.platform === 'win32') assert(mx.system.effects, 'animations non coupées');
+    assert(!fs.existsSync(path.join(D, 'profiles/t9/Default/Cache')), 'cache du profil fermé'); assert(fs.existsSync(path.join(D, 'profiles/t0/Default/Cache/x')), 'profil ouvert touché');
+    for (const t9 of ['Default/Network/Cookies', 'Default/Local Storage/y']) assert(fs.existsSync(path.join(D, 'profiles/t9', t9)), 'données de connexion touchées');
+    assert((await js("return await gb.invoke('optim:max')")).ok); // 2e clic : la sauvegarde d'origine doit rester
+    if (process.env.SHOT) { await js("goPage('optim'); await loadOptim(true); await loadTop()"); await wait(1500); fs.writeFileSync(process.env.SHOT, (await win.webContents.capturePage()).toPNG()); }
+    const top = await js("return await gb.invoke('optim:top')"); console.log('processus :', JSON.stringify(top.slice(0, 4))); if (process.platform === 'win32') assert(top.length > 3, 'processus Windows');
+    assert((await js("return await gb.invoke('optim:undo')")).ok);
+    assert.deepStrictEqual(await js("return (await gb.invoke('optim:status',{system:true})).system"), sys0, 'Windows non remis comme avant');
+    assert.strictEqual(await js("return (await gb.invoke('gb:state')).settings.uiPriority"), false, 'réglages non remis');
     // fenêtre réduite puis rouverte : l'interface rattrape son retard
     win.minimize(); await wait(500); await js("await gb.invoke('settings:save',{theme:'dark'})"); await wait(800); win.restore(); win.show(); win.focus(); await wait(1200);
     assert.strictEqual(await js('return S.data.settings.theme'), 'dark', 'rattrapage après réduction');

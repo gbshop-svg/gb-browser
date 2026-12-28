@@ -17,6 +17,7 @@ const FP = require('./fingerprint');
 const { Guardian } = require('./guardian');
 const dotbauto = require('./dotbauto');
 const winicon = require('./winicon');
+const optimize = require('./optimize');
 
 app.disableHardwareAcceleration();
 
@@ -71,6 +72,7 @@ const DEFAULT_SETTINGS = {
   fpEnabled: true,
   notify: true,
   ecoRam: true,
+  uiPriority: false,        // GB Browser passe avant les navigateurs (page Optimisation)
   lightMode: false,         // mode léger : fenêtres cachées au ralenti (sauf DotB auto / warm / sourcing) et navigateurs en priorité basse
   allow3pCookies: true,
   memorySaver: true,
@@ -971,7 +973,7 @@ async function openProfile(id, { force = false, url = null, headless = false, no
     broadcast();
   });
   running.set(id, { child, relay });
-  if (store.settings.lightMode && child.pid) try { os.setPriority(child.pid, os.constants.priority.PRIORITY_BELOW_NORMAL); } catch {} // le reste du PC passe avant
+  if (store.settings.lightMode) optimize.setPriority(child.pid, 'PRIORITY_BELOW_NORMAL'); // le reste du PC passe avant
   if (!headless && !noDotb && !(store.keepOpen || []).includes(id)) { store.keepOpen = [...(store.keepOpen || []), id]; save(); }
   if (!headless) {
     child.on('exit', (code, signal) => { lastExit.set(id, { code, signal, at: Date.now() }); });
@@ -1378,6 +1380,7 @@ async function reopenAfterBoot() {
     if (openSet.has(id) || launching.has(id)) continue;
     await openProfile(id).catch(() => {});
     await sleep(25000); // un par un : la machine vient de démarrer
+    await optimize.waitCalm(); // processeur encore saturé : on patiente avant le suivant
   }
 }
 
@@ -1427,6 +1430,7 @@ async function nightEnd() {
       if (openSet.has(id) || launching.has(id)) continue;
       await openProfile(id).catch(() => {});
       await sleep(25000); // un par un : DotB démarre dans chacun
+      await optimize.waitCalm();
     }
     store.nightClosed = [];
     save();
@@ -4292,7 +4296,7 @@ function setupIPC() {
 
   // Paramètres
   handle('settings:save', (data = {}) => {
-    const allowed = ['browserPath', 'browserEngine', 'profilesDir', 'startUrl', 'gbUrl', 'theme', 'dotbToken', 'proxyTimeout', 'warmIntensity', 'warmPaused', 'closeWelcome', 'scalencyDir', 'startUrls', 'fpEnabled', 'notify', 'ecoRam', 'lightMode', 'autoWarm', 'allow3pCookies', 'autoPrudence', 'memorySaver', 'autoUpdate', 'morningCheck', 'pubAlert', 'gbKey', 'vintedIcon', 'shieldsOffVinted', 'autoStart', 'nightlyRestart', 'shieldsOffAll', 'nightShein', 'autoRaise', 'dotbRange', 'nightWarm', 'sourcingEdge', 'recoursUrl', 'recoursTemplate'];
+    const allowed = ['browserPath', 'browserEngine', 'profilesDir', 'startUrl', 'gbUrl', 'theme', 'dotbToken', 'proxyTimeout', 'warmIntensity', 'warmPaused', 'closeWelcome', 'scalencyDir', 'startUrls', 'fpEnabled', 'notify', 'ecoRam', 'lightMode', 'uiPriority', 'autoWarm', 'allow3pCookies', 'autoPrudence', 'memorySaver', 'autoUpdate', 'morningCheck', 'pubAlert', 'gbKey', 'vintedIcon', 'shieldsOffVinted', 'autoStart', 'nightlyRestart', 'shieldsOffAll', 'nightShein', 'autoRaise', 'dotbRange', 'nightWarm', 'sourcingEdge', 'recoursUrl', 'recoursTemplate'];
     for (const k of allowed) if (k in data) store.settings[k] = data[k];
     if ('profilesDir' in data) {
       store.settings.profilesDir = data.profilesDir || DEFAULT_PROFILES_DIR;
@@ -4302,9 +4306,17 @@ function setupIPC() {
     save(); broadcast();
     if ('dotbToken' in data && data.dotbToken) setTimeout(() => dotbWatch().catch(() => {}), 500);
     if ('autoStart' in data) applyAutoStart();
+    if ('lightMode' in data || 'uiPriority' in data) applyPriorities();
     return true;
   });
   handle('gb:push', () => gbPush(true));
+
+  // Page Optimisation
+  handle('optim:status', (o) => optimStatus(o || {}));
+  handle('optim:top', () => optimize.topProcesses());
+  handle('optim:max', () => optimMax());
+  handle('optim:undo', () => optimUndo());
+  handle('optim:clean', () => optimClean());
   handle('settings:pickBrowser', async () => {
     const r = await dialog.showOpenDialog(mainWindow, {
       title: process.platform === 'darwin' ? 'Choisis le navigateur' : 'Choisis brave.exe', properties: ['openFile'],
@@ -4328,11 +4340,75 @@ function setupIPC() {
 
 nativeTheme.on('updated', broadcast);
 
+// ══════════════════════════════════════════════════════
+// PAGE OPTIMISATION — « Puissance max » et retour en arrière
+// ══════════════════════════════════════════════════════
+const OPTIM_KEYS = ['lightMode', 'uiPriority', 'ecoRam', 'memorySaver'];
+let optimBusy = false, optimSystem = null;
+
+/** GB passe devant (interface réactive), les navigateurs derrière. Appliqué tout de suite aux profils ouverts par GB. */
+function applyPriorities() {
+  const ui = store.settings.uiPriority ? 'PRIORITY_ABOVE_NORMAL' : 'PRIORITY_NORMAL';
+  optimize.setPriority(process.pid, ui);
+  if (mainWindow && !mainWindow.isDestroyed()) optimize.setPriority(mainWindow.webContents.getOSProcessId(), ui);
+  for (const [, r] of running) if (r.child && r.child.exitCode === null) optimize.setPriority(r.child.pid, store.settings.lightMode ? 'PRIORITY_BELOW_NORMAL' : 'PRIORITY_NORMAL');
+}
+async function optimStatus({ system = false } = {}) {
+  if (system || !optimSystem) optimSystem = await optimize.readSystem();
+  return {
+    cpu: optimize.cpuPercent(), cores: os.cpus().length, cpuName: ((os.cpus()[0] || {}).model || '').trim(),
+    ram: { total: os.totalmem(), free: os.freemem() }, disk: await optimize.disk(DATA_DIR),
+    open: openSet.size, system: optimSystem, active: !!store.optimBackup, busy: optimBusy,
+  };
+}
+async function optimClean() {
+  const isOpen = (p) => openSet.has(p.id) || launching.has(p.id) || busy.has(p.id) || (running.has(p.id) && running.get(p.id).child && running.get(p.id).child.exitCode === null);
+  const byDir = new Map();
+  for (const p of store.profiles) if (p.dir && !isOpen(p) && !(await portAlive(portOf(p)))) byDir.set(udir(p), p);
+  const freed = await optimize.cleanCaches([...byDir.keys()], (d) => !isOpen(byDir.get(d)));
+  log(`Optimisation : caches de ${byDir.size} profil(s) fermé(s) vidés (${Math.round(freed / 1048576)} Mo)`, 'success');
+  return { freed, profiles: byDir.size };
+}
+async function optimMax() {
+  if (optimBusy) return { ok: false, error: 'Optimisation déjà en cours' };
+  optimBusy = true;
+  try {
+    const sys = await optimize.applySystem();
+    // Une seule sauvegarde : un 2e clic ne doit pas écraser les vrais réglages d'origine
+    if (!store.optimBackup) store.optimBackup = { system: sys.backup, settings: Object.fromEntries(OPTIM_KEYS.map((k) => [k, store.settings[k]])) };
+    for (const k of OPTIM_KEYS) store.settings[k] = true;
+    applyPriorities();
+    save(); broadcast();
+    const clean = await optimClean();
+    const lowRam = os.freemem() / os.totalmem() < 0.35;
+    if (lowRam) await purgeAll();
+    optimSystem = await optimize.readSystem();
+    log('Optimisation : puissance max activée', 'success');
+    return { ok: true, system: optimSystem, freed: clean.freed, purged: lowRam, reopen: openSet.size };
+  } finally { optimBusy = false; }
+}
+async function optimUndo() {
+  const b = store.optimBackup;
+  if (!b || optimBusy) return { ok: false, error: optimBusy ? 'Optimisation en cours' : 'Rien à annuler' };
+  optimBusy = true;
+  try {
+    await optimize.restoreSystem(b.system);
+    Object.assign(store.settings, b.settings);
+    store.optimBackup = null;
+    applyPriorities();
+    optimSystem = await optimize.readSystem();
+    save(); broadcast();
+    log('Optimisation : réglages d’avant remis');
+    return { ok: true };
+  } finally { optimBusy = false; }
+}
+
 // ── Démarrage ─────────────────────────────────────────
 app.whenReady().then(() => {
   log(`GB Browser ${app.getVersion()} démarré (Electron ${process.versions.electron})`);
   setupIPC();
   createWindow();
+  if (store.settings.uiPriority) mainWindow.webContents.once('did-finish-load', applyPriorities);
   const b = browsers.detect(store.settings.browserPath);
   if (b) log(`Navigateur : ${b.name} (${b.path})`);
   else log('Brave introuvable — installe Brave ou indique brave.exe dans Paramètres', 'error');
