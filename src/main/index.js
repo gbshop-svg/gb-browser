@@ -85,7 +85,7 @@ const DEFAULT_SETTINGS = {
   autoWarm: { from: 9, to: 21 },
   // 2.9.90 : page de contestation Vinted + modèle de recours modifiable par l'utilisateur dans Paramètres.
   // Chaque compte n'a droit qu'à UN SEUL recours : flow semi-auto = GB Browser pré-remplit, l'utilisateur relit et envoie.
-  recoursUrl: 'https://www.vinted.fr/help/customer-support',
+  recoursUrl: 'https://www.vinted.fr/inbox',
   recoursTemplate:
     'Bonjour,\n\n' +
     'Je conteste la suspension définitive de mon compte.\n\n' +
@@ -126,6 +126,15 @@ function newProfileObj(num, data = {}, dir) {
     banSource: data.banSource || null,         // 'saas' (auto via /api/gb/accounts) ou 'manual' (bouton dans l'UI)
     recoursStatus: data.recoursStatus || null, // null | 'pending' | 'sent' | 'rejected' | 'accepted'
     recoursSentAt: data.recoursSentAt || null, // date d'envoi du recours
+    // 2.9.91 : déclenchement du recours depuis le SaaS (Raphaël : « quand je fasse envoyé la demande
+    // ça le fasse direct sur le VPS »). Le SaaS pousse l'URL exacte de la conversation Vinted + le
+    // texte édité par l'utilisateur dans le dashboard Recours. GB Browser ouvre la conv, clique « Faire
+    // appel » et pré-remplit le texte. Jamais d'envoi auto : le clic Envoyer reste à l'utilisateur.
+    currentRecoursText: data.currentRecoursText || null,   // texte du recours (généré/édité côté SaaS)
+    currentRecoursUrl: data.currentRecoursUrl || null,     // URL de la conv Vinted de blocage (ex: /inbox/{uuid})
+    currentRecoursMotif: data.currentRecoursMotif || null, // motif choisi dans le SaaS (contrefaçon, autre, ...)
+    recoursRequestedAt: data.recoursRequestedAt || null,   // date de la demande côté SaaS (déduplication)
+    recoursHandledAt: data.recoursHandledAt || null,       // date à laquelle GB Browser a lancé le flow
   };
 }
 
@@ -580,64 +589,96 @@ const noDotbSessions = new Set(); // profils ouverts par le warm : sans DotB (si
 // 2.9.45 : petit message dans le journal pendant l'attente entre deux lancements
 function busyNote(msg) { try { log(msg, 'info'); } catch {} }
 
-// 2.9.90 : pré-remplissage du formulaire de recours Vinted après ouverture en mode recours only.
-// On attend que l'utilisateur ait navigué jusqu'au formulaire (ou on y est déjà), puis on insère le template.
+// 2.9.90/91 : pré-remplissage du formulaire « Faire appel » de Vinted.
+// Priorité au texte custom poussé par le SaaS (currentRecoursText, personnalisé par compte) sur le template global.
+// Si on est sur une conv Vinted (/inbox/{uuid}) et que le bouton « Faire appel » n'a pas encore été cliqué,
+// le script le trouve et le clique pour ouvrir le formulaire, PUIS pré-remplit.
 // Jamais d'envoi automatique — l'utilisateur relit et clique Envoyer lui-même (un seul recours par compte).
 async function prefillRecours(id) {
   const p = findProfile(id);
   if (!p || !(await portAlive(portOf(p)))) throw new Error('Profil fermé');
-  const template = (store.settings.recoursTemplate || '').trim();
-  if (!template) throw new Error('Template de recours vide (Paramètres)');
+  // Priorité : texte poussé par le SaaS pour ce compte, sinon motif → mapping, sinon template global.
+  const text = (p.currentRecoursText || store.settings.recoursTemplate || '').trim();
+  if (!text) throw new Error('Pas de texte de recours disponible (SaaS ou Paramètres)');
+  const motif = p.currentRecoursMotif || null; // 'contrefacon', 'automatisation', 'article', 'autre', ou null
   const c = await CDP.forPort(portOf(p));
   try {
     const { targetInfos } = await c.send('Target.getTargets');
     const pages = targetInfos.filter((t) => t.type === 'page' && /vinted\./i.test(t.url || ''));
     if (!pages.length) throw new Error('Aucun onglet Vinted ouvert');
-    const target = pages[0];
+    // Préfère une conv /inbox/{uuid} si plusieurs onglets Vinted ouverts
+    const target = pages.find((t) => /\/inbox\//.test(t.url || '')) || pages[0];
     const { sessionId } = await c.send('Target.attachToTarget', { targetId: target.targetId, flatten: true });
-    // Script : cherche le textarea le plus grand, pré-remplit avec le template, sélectionne « Autre » si un select est présent.
-    // Marche sur le formulaire de support Vinted et les variantes récentes. Idempotent : ne touche pas si déjà rempli.
-    const expr = `(() => {
+    // Script :
+    //  1) essaie d'ouvrir le formulaire via un bouton « Faire appel » / « Make an appeal » / « Contester » si présent
+    //  2) attend un peu que le formulaire se monte
+    //  3) sélectionne le motif approprié (radio ou bouton) si possible
+    //  4) pré-remplit le textarea le plus grand avec le texte
+    const expr = `(async () => {
       try {
-        const tpl = ${JSON.stringify(template)};
-        // 1) Textarea : on prend le plus grand et le plus visible
-        const areas = [...document.querySelectorAll('textarea')].filter((t) => {
+        const txt = ${JSON.stringify(text)};
+        const wantedMotif = ${JSON.stringify(motif)};
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const isVisible = (el) => {
+          if (!el) return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none';
+        };
+        // 1) Bouton « Faire appel »
+        let appealClicked = false;
+        const appealRe = /faire\\s*appel|make\\s*an?\\s*appeal|contester|appeal|dispute|einspruch/i;
+        const clickables = [...document.querySelectorAll('button, a, [role="button"]')].filter(isVisible);
+        const appealBtn = clickables.find((b) => appealRe.test((b.textContent || '').trim()));
+        if (appealBtn) { appealBtn.click(); appealClicked = true; await sleep(1500); }
+        // 2) Motif — tente de matcher un bouton/radio par son libellé
+        let motifSet = false;
+        if (wantedMotif) {
+          const motifRegex = {
+            contrefacon: /contrefa[cç]on|counterfeit|f[aä]lschung/i,
+            automatisation: /automatisation|automation|bot/i,
+            article: /article\\s*(pas|non)\\s*conforme|not\\s*(as\\s*)?described|artikel\\s*entspricht/i,
+            autre: /^autre$|^other$|^sonstige$/i,
+          }[wantedMotif];
+          if (motifRegex) {
+            const choices = [...document.querySelectorAll('button, [role="button"], label, [role="radio"]')].filter(isVisible);
+            const match = choices.find((b) => motifRegex.test((b.textContent || '').trim()));
+            if (match) { match.click(); motifSet = true; await sleep(400); }
+          }
+        }
+        // 3) Textarea : le plus grand et visible, qui n'est pas déjà bien rempli
+        const areas = [...document.querySelectorAll('textarea, [contenteditable="true"]')].filter((t) => {
+          if (!isVisible(t)) return false;
           const r = t.getBoundingClientRect();
-          return r.width > 100 && r.height > 50 && getComputedStyle(t).display !== 'none';
-        });
+          return r.width > 100 && r.height > 50;
+        }).sort((a, b) => (b.offsetHeight * b.offsetWidth) - (a.offsetHeight * a.offsetWidth));
         let filled = false;
         if (areas.length) {
-          const ta = areas.sort((a, b) => (b.offsetHeight * b.offsetWidth) - (a.offsetHeight * a.offsetWidth))[0];
-          if (!ta.value || ta.value.length < 20) {
-            // Utilise le setter natif pour déclencher React / Vue
-            const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
-            setter.call(ta, tpl);
+          const ta = areas[0];
+          const current = ta.value !== undefined ? ta.value : ta.textContent;
+          if (!current || current.length < 20) {
+            if (ta.tagName === 'TEXTAREA') {
+              const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+              setter.call(ta, txt);
+            } else { ta.textContent = txt; }
             ta.dispatchEvent(new Event('input', { bubbles: true }));
             ta.dispatchEvent(new Event('change', { bubbles: true }));
+            ta.focus();
             filled = true;
           }
         }
-        // 2) Select « motif » : essaie de choisir « Autre » si présent
-        let motif = false;
-        const selects = [...document.querySelectorAll('select')];
-        for (const s of selects) {
-          const opt = [...s.options].find((o) => /autre|other|sonstige/i.test(o.text));
-          if (opt && s.value !== opt.value) {
-            s.value = opt.value;
-            s.dispatchEvent(new Event('change', { bubbles: true }));
-            motif = true;
-            break;
-          }
-        }
-        return { filled, motif, areas: areas.length, selects: selects.length };
+        return { appealClicked, motifSet, filled, areas: areas.length, url: location.href };
       } catch (e) { return { error: e.message }; }
     })()`;
-    const r = await c.send('Runtime.evaluate', { expression: expr, returnByValue: true }, sessionId);
+    const r = await c.send('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true }, sessionId);
     await c.send('Target.detachFromTarget', { sessionId }).catch(() => {});
     const v = r && r.result && r.result.value;
     if (v && v.error) throw new Error(v.error);
-    if (v && v.filled) log(`${pcode(p)} : recours pré-rempli (template + ${v.motif ? 'motif « Autre »' : 'pas de motif à régler'}) — relis et clique Envoyer`, 'success');
-    else log(`${pcode(p)} : aucun formulaire de recours détecté sur cet onglet — navigue vers la page de contestation puis ré-essaie`, 'warn');
+    const bits = [];
+    if (v && v.appealClicked) bits.push('bouton « Faire appel » cliqué');
+    if (v && v.motifSet) bits.push(`motif « ${motif} » sélectionné`);
+    if (v && v.filled) bits.push('texte pré-rempli');
+    if (bits.length) log(`${pcode(p)} : ${bits.join(', ')} — relis et clique Envoyer`, 'success');
+    else log(`${pcode(p)} : rien à pré-remplir sur cette page (va sur la conv de blocage puis clique « Pré-remplir »)`, 'warn');
     return v;
   } finally {
     c.close();
@@ -654,11 +695,12 @@ async function openProfile(id, { force = false, url = null, headless = false, no
     log(`${pcode(p)} : profil banni à vie — lancement ignoré (clique « Envoyer le recours » pour ouvrir en mode recours)`, 'warn');
     return { ok: false, error: 'Profil banni à vie — ouvrir en mode recours seulement' };
   }
-  // En mode recours : pas de DotB, ouverture sur la page de contestation Vinted, puis pré-remplissage.
+  // En mode recours : pas de DotB, ouverture sur la conv Vinted du blocage (priorité à l'URL du SaaS
+  // si fournie), puis pré-remplissage avec le texte custom ou le template global.
   if (recoursOnly) {
     noDotb = true;
     noDotbSessions.add(id);
-    url = url || store.settings.recoursUrl || 'https://www.vinted.fr/help/customer-support';
+    url = url || p.currentRecoursUrl || store.settings.recoursUrl || 'https://www.vinted.fr/inbox';
   }
 
   const b = browserFor(p);
@@ -2288,17 +2330,24 @@ async function gbPush(manual = false) {
     const mem = os.totalmem(), free = os.freemem();
     const res = await fetch(`${base}/api/gb/accounts`, {
       method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
-      body: JSON.stringify({ version: app.getVersion(), dotbExt: (() => { const e = store.extensions.find((x) => x.webstoreId === DOTB_EXT_ID); return { version: e ? e.version : null, latest: dotbUpd.latest, updatedAt: dotbUpd.updatedAt, from: dotbUpd.from, pending: dotbUpd.pending.length, lastCheck: dotbUpd.lastCheck, error: dotbUpd.error }; })(), machine: os.hostname().slice(0, 40), ram: { used: Math.round((mem - free) / 1048576), total: Math.round(mem / 1048576) }, accounts: gbAccountsPayload() }),
+      body: JSON.stringify({
+        version: app.getVersion(),
+        dotbExt: (() => { const e = store.extensions.find((x) => x.webstoreId === DOTB_EXT_ID); return { version: e ? e.version : null, latest: dotbUpd.latest, updatedAt: dotbUpd.updatedAt, from: dotbUpd.from, pending: dotbUpd.pending.length, lastCheck: dotbUpd.lastCheck, error: dotbUpd.error }; })(),
+        machine: os.hostname().slice(0, 40),
+        ram: { used: Math.round((mem - free) / 1048576), total: Math.round(mem / 1048576) },
+        accounts: gbAccountsPayload(),
+        // 2.9.91 : confirme au SaaS les recours que GB Browser a traités (dedup côté site)
+        recoursTriggered: recoursTriggeredPayload(),
+      }),
       signal: AbortSignal.timeout(15000),
     });
     const j = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(res.status === 401 ? 'Clé refusée par le site' : j.error || `Erreur ${res.status}`);
     gbLinkState = { ok: true, at: new Date().toISOString(), error: null };
     if (manual) log(`Groupe Barbaray : ${j.received} compte(s) envoyé(s) au site`, 'success');
-    // 2.9.90 : le site renvoie la liste des comptes bannis à vie (permanent: true côté SaaS)
-    // et la liste des réhabilités (pour annuler un ban si Vinted a accepté le recours).
-    // bannedIds / unbannedIds : tableaux de dotbAccountId (strings).
-    syncBannedFromSaas(j.bannedIds || [], j.unbannedIds || []);
+    // 2.9.90/91 : le site renvoie la liste des comptes bannis à vie, les réhabilités,
+    // et les recours à déclencher sur le VPS (bouton « Envoyer depuis VPS » dans le SaaS).
+    syncBannedFromSaas(j.bannedIds || [], j.unbannedIds || [], j.recoursToSend || []);
   } catch (e) {
     const changed = gbLinkState.ok !== false;
     gbLinkState = { ok: false, at: new Date().toISOString(), error: e.message };
@@ -2312,10 +2361,13 @@ async function gbPush(manual = false) {
 // Le site identifie les comptes bannis (permanent: true dans l'historique des blocages ou bouton « Compte banni »)
 // et nous envoie leurs dotbAccountId. On marque les profils liés, on ferme ceux qui tournent encore,
 // et on les sort de keepOpen pour qu'ils ne redémarrent pas au prochain lancement.
-function syncBannedFromSaas(bannedIds, unbannedIds) {
-  if (!Array.isArray(bannedIds) && !Array.isArray(unbannedIds)) return;
+// ── 2.9.91 : + déclenchement de recours depuis le SaaS. Le SaaS pousse recoursToSend avec l'URL
+// exacte de la conversation Vinted et le texte à coller. GB Browser ouvre direct la bonne conv.
+function syncBannedFromSaas(bannedIds, unbannedIds, recoursToSend) {
+  if (!Array.isArray(bannedIds) && !Array.isArray(unbannedIds) && !Array.isArray(recoursToSend)) return;
   const bannedSet = new Set((bannedIds || []).map(String));
   const unbannedSet = new Set((unbannedIds || []).map(String));
+  const recoursMap = new Map((recoursToSend || []).map((r) => [String(r.dotbAccountId), r]));
   let changed = 0;
   for (const p of store.profiles) {
     const dotbId = p.dotbAccountId ? String(p.dotbAccountId) : null;
@@ -2343,8 +2395,47 @@ function syncBannedFromSaas(bannedIds, unbannedIds) {
       log(`${pcode(p)} ${p.name} : réhabilité par le site — profil réactivé`, 'success');
       notify('Compte réhabilité', `${pcode(p)} ${p.name} : recours accepté`);
     }
+    // Déclenchement de recours depuis le SaaS : nouvelle demande (requestedAt > dernier handledAt)
+    if (dotbId && recoursMap.has(dotbId)) {
+      const r = recoursMap.get(dotbId);
+      const requestedAt = r.requestedAt || new Date().toISOString();
+      const alreadyHandled = p.recoursHandledAt && p.recoursHandledAt >= requestedAt;
+      if (!alreadyHandled && p.banned) {
+        p.currentRecoursText = r.text || null;
+        p.currentRecoursUrl = r.inboxUrl || r.url || null;
+        p.currentRecoursMotif = r.motif || null;
+        p.recoursRequestedAt = requestedAt;
+        p.recoursHandledAt = new Date().toISOString();
+        changed++;
+        log(`${pcode(p)} ${p.name} : demande de recours reçue du site — ouverture du profil en cours`, 'info');
+        notify('Recours à envoyer', `${pcode(p)} ${p.name} : GB Browser ouvre la conversation Vinted`);
+        // Lance le profil en mode recours avec l'URL exacte de la conv. Fire-and-forget.
+        setTimeout(() => {
+          openProfile(p.id, { recoursOnly: true, url: p.currentRecoursUrl || undefined })
+            .then((res) => { if (!res.ok) log(`${pcode(p)} : ouverture recours impossible — ${res.error}`, 'error'); })
+            .catch((e) => log(`${pcode(p)} : erreur ouverture recours — ${e.message}`, 'error'));
+        }, 500);
+      }
+    }
   }
   if (changed) { save(); broadcast(); }
+}
+
+// ── 2.9.91 : liste des recours que GB Browser a lancés, renvoyée au SaaS dans le prochain gbPush.
+// Le SaaS les retire alors de recoursToSend pour éviter les doublons et affiche « Ouvert sur le VPS ».
+function recoursTriggeredPayload() {
+  const out = [];
+  for (const p of store.profiles) {
+    if (p.recoursHandledAt && p.dotbAccountId) {
+      out.push({
+        dotbAccountId: String(p.dotbAccountId),
+        requestedAt: p.recoursRequestedAt || null,
+        handledAt: p.recoursHandledAt,
+        status: p.recoursStatus || 'opened',
+      });
+    }
+  }
+  return out;
 }
 
 // ── Liaison automatique profil ↔ compte DotB : même pseudo Vinted (ou nom du profil = pseudo) ──
@@ -3543,6 +3634,12 @@ function setupIPC() {
     p.banSource = null;
     p.recoursStatus = null;
     p.recoursSentAt = null;
+    // 2.9.91 : nettoie aussi les champs de déclenchement SaaS
+    p.currentRecoursText = null;
+    p.currentRecoursUrl = null;
+    p.currentRecoursMotif = null;
+    p.recoursRequestedAt = null;
+    p.recoursHandledAt = null;
     save(); broadcast();
     log(`${pcode(p)} ${p.name} : ban annulé — profil réactivé`, 'info');
     return { ok: true };
@@ -3575,6 +3672,10 @@ function setupIPC() {
     if (!p.banned) return { ok: false, error: 'Profil non banni' };
     p.recoursStatus = 'sent';
     p.recoursSentAt = new Date().toISOString();
+    // 2.9.91 : nettoie les champs de déclenchement (le recours a été envoyé, plus besoin)
+    p.currentRecoursText = null;
+    p.currentRecoursUrl = null;
+    p.currentRecoursMotif = null;
     // Ferme le profil : le recours est envoyé, pas besoin de garder la fenêtre ouverte
     if (openSet.has(id)) closeProfile(id, { quiet: true }).catch(() => {});
     save(); broadcast();

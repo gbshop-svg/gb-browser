@@ -393,9 +393,12 @@ function rowProfile(p) {
   // Badge statut : en mode banni, remplace par un badge rouge « BANNI À VIE » (+ sous-statut recours)
   let statusBadge;
   if (p.banned) {
+    // 2.9.91 : si un recours a été déclenché depuis le SaaS et n'est pas encore envoyé, on l'affiche
+    const triggered = p.currentRecoursText && p.recoursStatus !== 'sent';
     const sub = p.recoursStatus === 'sent' ? 'recours envoyé'
       : p.recoursStatus === 'rejected' ? 'recours refusé'
       : p.recoursStatus === 'accepted' ? 'recours accepté'
+      : triggered ? 'recours lancé depuis le site'
       : 'recours à faire';
     statusBadge = `<span class="badge red" title="${esc(p.banReason || 'Compte Vinted banni à vie')}" style="background:#fee2e2;color:#991b1b;border:1px solid #fecaca"><span class="bd" style="background:#ef4444"></span>⛔ BANNI · ${sub}</span>`;
   } else {
