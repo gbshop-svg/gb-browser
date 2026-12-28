@@ -402,3 +402,16 @@ tr.banned-row .pcell .pname { text-decoration: line-through; opacity: .78; }
 
 /* Journal : les lignes hors écran ne sont pas dessinées */
 .log-line { content-visibility: auto; contain-intrinsic-size: auto 38px; }
+
+/* ── Page Optimisation ── */
+.opt-hero { display: flex; align-items: center; gap: 20px; padding: 22px; }
+.opt-hero h2 { font-size: 18px; font-weight: 700; margin: 0 0 4px; }
+.opt-hero p { margin: 0; font-size: 13px; color: var(--text-3); line-height: 1.5; max-width: 62ch; }
+.opt-hero .oa { margin-left: auto; display: flex; gap: 8px; flex-shrink: 0; }
+.opt-hero .btn.primary { padding: 12px 20px; font-size: 14px; }
+.opt-stats { display: grid; grid-template-columns: repeat(4, 1fr); }
+.opt-bar { height: 5px; border-radius: 3px; background: var(--hover); overflow: hidden; margin-top: 7px; width: 110px; }
+.opt-bar i { display: block; height: 100%; background: var(--green); }
+.opt-bar.warn i { background: var(--orange); }
+.opt-bar.hot i { background: var(--red); }
+.opt-advice { padding: 14px 18px; font-size: 13px; line-height: 1.55; }

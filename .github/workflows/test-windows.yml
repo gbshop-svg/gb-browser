@@ -19,6 +19,12 @@ jobs:
       - run: npm install
       - run: node test/cdp.js
       - run: npx electron test/smoke.js
+        env:
+          SHOT: ${{ github.workspace }}\optim.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: capture-optimisation
+          path: optim.png
       - run: node test/winicon.js
       - run: npx electron-builder --win nsis --publish never
       - uses: actions/upload-artifact@v4
