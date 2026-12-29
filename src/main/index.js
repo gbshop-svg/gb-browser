@@ -21,6 +21,7 @@ const optimize = require('./optimize');
 const { Discord, LoadWatch, validUrl: validHook, DEFAULT_CATS, catOf } = require('./discord');
 const { History } = require('./history');
 const { Repair } = require('./repair');
+const menage = require('./menage');
 const { lire: lireRecours } = require('./recours');
 
 app.disableHardwareAcceleration();
@@ -1436,6 +1437,7 @@ async function warmProfile(id, { intensity: forced, closeAfter = false, focus = 
     warmClocks.delete(id);
     warmStops.delete(id);
     broadcast();
+    prevoirFermeture(p, focus === 'creation' || wasOpen ? 20 * 60e3 : 60e3).catch(() => {}); // création : 20 min pour prendre la main
     // Profil ouvert par le warm (donc sans DotB) : on le ferme. S'il doit rester ouvert (« relancer s'il plante »
     // ou DotB automatique), on le rouvre normalement, avec DotB et ses automatisations.
     const nightNow = nightOn() && inNight(); // la nuit : le compte reste fermé jusqu'à 07h
@@ -4121,6 +4123,51 @@ async function withPage(p, fn) {
     return await fn(c, pages);
   } finally { c.close(); }
 }
+/** Sourcing : l'extension laisse des pages ouvertes, chacune garde sa RAM. On ferme les finies, 3 onglets au plus restent. */
+const ongletsVus = new Map();
+let menageBusy = false;
+async function menageSourcing() {
+  const p = sourcingProfile();
+  if (!p || !openSet.has(p.id) || busy.has(p.id) || launching.has(p.id) || menageBusy) return 0;
+  menageBusy = true;
+  try {
+    return await withPage(p, async (c, pages) => {
+      const l = pages.map((x) => ({ id: x.targetId, url: x.url })), debordement = l.length > 10;
+      let n = 0;
+      for (const id of menage.aFermer(l, ongletsVus, Date.now())) {
+        if (!debordement) { // l'onglet que tu regardes n'est pas fermé
+          const { sessionId } = await c.send('Target.attachToTarget', { targetId: id, flatten: true }, undefined, 3000);
+          const v = await c.send('Runtime.evaluate', { expression: 'document.visibilityState', returnByValue: true }, sessionId, 2000).catch(() => null);
+          await c.send('Target.detachFromTarget', { sessionId }, undefined, 2000).catch(() => {});
+          if (v && v.result && v.result.value === 'visible') continue;
+        }
+        await c.send('Target.closeTarget', { targetId: id }, undefined, 3000).then(() => n++).catch(() => {});
+      }
+      if (n) log(`${pcode(p)} : ${n} page${n > 1 ? 's' : ''} SHEIN terminée${n > 1 ? 's' : ''} fermée${n > 1 ? 's' : ''}`, 'info');
+      return n;
+    });
+  } finally { menageBusy = false; }
+}
+/** Profil sans compte Vinted, warm fini : il ne sert plus à rien ouvert. Fermé, sauf si tu t'en sers entre-temps. */
+const apresWarm = new Map(); // id → { at, delai, urls }
+const urlsDe = (p) => withPage(p, async (_, pages) => pages.map((x) => x.url).sort().join('\n'));
+async function prevoirFermeture(p, delai) {
+  if (p.sourcing || p.dotbAccountId || (p.vinted && p.vinted.login) || !openSet.has(p.id)) return;
+  await sleep(4000);
+  apresWarm.set(p.id, { at: Date.now(), delai, urls: await urlsDe(p).catch(() => '') });
+}
+async function fermerApresWarm() {
+  for (const [id, w] of [...apresWarm]) {
+    const p = findProfile(id);
+    if (!p || !openSet.has(id) || busy.has(id)) { apresWarm.delete(id); continue; }
+    if (Date.now() - w.at < w.delai) continue;
+    apresWarm.delete(id);
+    const u = await urlsDe(p).catch(() => null);
+    if (u == null || u !== w.urls) continue; // les pages ont changé : tu es dessus
+    await closeProfile(id, { quiet: true });
+    log(`${pcode(p)} ${p.name} : warm fini, profil fermé pour libérer la RAM`, 'success');
+  }
+}
 async function reveiller(c, targetId, sessionId) {
   const visible = async () => { const v = await c.send('Runtime.evaluate', { expression: 'document.visibilityState', returnByValue: true }, sessionId, 2000).catch(() => null); return !v || !v.result || v.result.value !== 'hidden'; };
   const attendre = async (ms) => { for (const fin = Date.now() + ms; Date.now() < fin; await sleep(60)) if (await visible()) return true; return false; };
@@ -5092,6 +5139,7 @@ app.whenReady().then(() => {
   setTimeout(() => scheduler().catch(() => {}), 20000);
   setInterval(() => dotbWatch().catch(() => {}), 180000);
   setInterval(() => repair.tick().then(broadcast).catch(() => {}), 180000);
+  setInterval(() => { menageSourcing().catch(() => {}); fermerApresWarm().catch(() => {}); }, 60e3);
   setInterval(() => optimAuto().catch(() => {}), 2 * 3600e3);
   setInterval(() => pubWatch().catch(() => {}), 300000);
   setInterval(() => gbPush().catch(() => {}), 300000);

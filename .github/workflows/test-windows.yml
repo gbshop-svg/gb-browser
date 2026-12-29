@@ -21,6 +21,7 @@ jobs:
       - run: node test/discord.js
       - run: node test/reparation.js
       - run: node test/recours.js
+      - run: node test/menage.js
       - run: node test/defender.js
       - name: Secrets lisibles après le changement de moteur
         shell: bash
