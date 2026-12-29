@@ -302,11 +302,13 @@ function profileCell(p, withVinted = false) {
 // ── Page Profils ─────────────────────────────────────
 // Actif = un vrai compte de vente : lié à DotB ou connecté à Vinted, pas banni, pas rangé (les profils vides et Sourcing n'en sont pas)
 const actif = (p) => !p.banned && !p.archived && !p.closedByVinted && !p.sourcing && !!(p.dotbAccountId || (p.vinted && p.vinted.login));
+// Pas connecté = Vinted dit « non connecté », ou jamais vérifié / pas encore confirmé (la pastille du profil dit lequel)
+const nonConnecte = (p) => !p.banned && !p.archived && !p.closedByVinted && !p.sourcing && !(p.vinted && p.vinted.logged === true);
 function filteredProfiles() {
   const q = S.search.trim().toLowerCase();
   return S.data.profiles
     .filter((p) => (S.filter === 'done' ? p.archived : !p.archived))
-    .filter((p) => (S.filter === 'all' || S.filter === 'done' ? true : S.filter === 'open' ? p.open : S.filter === 'actif' ? actif(p) : S.filter === 'banned' ? p.banned : p.status === S.filter))
+    .filter((p) => (S.filter === 'all' || S.filter === 'done' ? true : S.filter === 'open' ? p.open : S.filter === 'actif' ? actif(p) : S.filter === 'nonco' ? nonConnecte(p) : S.filter === 'banned' ? p.banned : p.status === S.filter))
     .filter((p) => !S.group || p.group === S.group)
     .filter((p) => !q || [p.name, p.group, p.notes, p.px && p.px.label, p.proxyTest && p.proxyTest.ip, pcode(p.num), p.dotbAccountLabel, ...(p.tags || [])].join(' ').toLowerCase().includes(q))
     .sort((a, b) => a.num - b.num);
@@ -328,7 +330,7 @@ function pageProfiles() {
   // 2.9.90 : nouvelle chip « Bannis » (uniquement s'il y en a) pour filtrer rapidement.
   const bannedN = ps.filter((p) => p.banned).length;
   const actifs = ps.filter(actif), aLancer = actifs.filter((p) => !p.open && !p.launching), file = (d.file || []).length, prets = ps.filter((p) => p.status === 'ready').length;
-  const chips = [{ k: 'all', label: 'Tous', n: ps.length }, { k: 'actif', label: 'Actifs', n: actifs.length, color: 'var(--green)' }, { k: 'open', label: 'Ouverts', n: openN, color: '#3b82f6' }]
+  const chips = [{ k: 'all', label: 'Tous', n: ps.length }, { k: 'actif', label: 'Actifs', n: actifs.length, color: 'var(--green)' }, { k: 'open', label: 'Ouverts', n: openN, color: '#3b82f6' }, { k: 'nonco', label: 'Pas connectés', n: ps.filter(nonConnecte).length, color: 'var(--red)' }]
     .concat(bannedN ? [{ k: 'banned', label: 'Bannis', n: bannedN, color: '#ef4444' }] : [])
     .concat(STATUSES.map((s) => ({ k: s.k, label: s.label, color: s.color, n: ps.filter((p) => p.status === s.k).length })))
     .concat(finis ? [{ k: 'done', label: 'Terminés', n: finis }] : []);
