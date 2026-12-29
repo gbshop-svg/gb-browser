@@ -296,7 +296,7 @@ function minis(p) {
   return out.length ? `<span class="minis">${out.join('')}</span>` : '';
 }
 function profileCell(p, withVinted = false) {
-  return `<div class="pcell">${avatar(p)}<div><div class="pname">${esc(p.name)}${p.sourcing ? '<span class="src-chip">Sourcing · nuit</span>' : (withVinted ? vintedChip(p) : '')}</div><div class="pmeta" title="Port ${p.port}">${pcode(p.num)}${withVinted ? minis(p) : ''}</div></div></div>`;
+  return `<div class="pcell">${avatar(p)}<div><div class="pname">${esc(p.name)}${p.sourcing ? '<span class="src-chip">Sourcing · nuit</span>' : (withVinted ? vintedChip(p) : '')}</div><div class="pmeta" title="Port ${p.port}">${pcode(p.num)}${p.open && (S.data.ramP || {})[p.id] ? ` · ${ramTxt(S.data.ramP[p.id])}` : ''}${withVinted ? minis(p) : ''}</div></div></div>`;
 }
 
 // ── Page Profils ─────────────────────────────────────
@@ -339,7 +339,7 @@ function pageProfiles() {
       <button class="btn" data-act="new-profile">${ic('plus')}Nouveau profil</button>
       ${file ? `<button class="btn primary" data-act="stop-file">${ic('square')}Arrêter le lancement (${file})</button>` : `<button class="btn primary" data-act="open-actifs" ${aLancer.length ? '' : 'disabled'}>${ic('play')}${aLancer.length ? `Lancer les actifs (${aLancer.length})` : 'Actifs tous ouverts'}</button>`}`)}
   <div class="page-body">
-    ${lotBar()}
+    ${lotBar()}${oubliesBar()}
     ${ps.length ? parc(ps, openN, linked, onlineLinked, lastAt) : ''}
     ${(() => {
       // 2.9.90 : bandeau d'alerte « X recours à faire » en haut de l'accueil s'il y a des profils bannis sans recours envoyé.
@@ -418,6 +418,11 @@ function lotBar() {
   return `<div class="card lot raté">${ic('alert')}<b>${esc(l.label)} : ${l.bad.length} profil${l.bad.length > 1 ? 's' : ''} sur ${l.total} n’${l.bad.length > 1 ? 'ont' : 'a'} pas répondu</b><span class="muted">${l.bad.map(esc).join(', ')}</span><button class="btn sm" data-act="lot-vu">OK</button></div>`;
 }
 
+function oubliesBar() {
+  const l = (S.data.oublies || []).map(prof).filter((p) => p && p.open); if (!l.length) return '';
+  const go = l.reduce((a, p) => a + ((S.data.ramP || {})[p.id] || 0), 0);
+  return `<div class="card lot">${ic('alert')}<b>${l.length} profil${l.length > 1 ? 's' : ''} oublié${l.length > 1 ? 's' : ''} ?</b><span class="muted">${l.map((p) => pcode(p.num)).join(', ')} : rien ne bouge depuis 2 h${go ? `, ${ramTxt(go)} de RAM` : ''}</span><button class="btn sm" data-act="oublies-fermer">Fermer</button><button class="btn sm ghost" style="margin-left:0" data-act="oublies-garder">Laisser ouverts</button></div>`;
+}
 function stat(icon, color, v, l, extra = '') {
   return `<div class="stat"><div class="si">${ic(icon)}</div><div><div class="v">${v}${extra}</div><div class="l">${l}</div></div></div>`;
 }
@@ -494,6 +499,7 @@ function healthIssues(p) {
   return out;
 }
 const fmtGo = (b) => (b / 1073741824).toFixed(1).replace('.', ',') + ' Go';
+const ramTxt = (b) => (b >= 1073741824 ? (b / 1073741824).toFixed(1).replace('.', ',') + ' Go' : Math.round(b / 1048576) + ' Mo');
 const fmtMo = (b) => Math.round(b / 1048576) + ' Mo';
 function ago(iso) {
   if (!iso) return '—';
@@ -1146,6 +1152,8 @@ function pageSettings() {
             <div class="ha"><button class="btn sm" data-act="update-check">${ic('refresh')}Vérifier les mises à jour</button><button class="btn sm" data-act="open-data">Ouvrir</button></div></div>
           <div class="setrow"><div class="st"><b>Mise à jour automatique</b><span>GB Browser installé (.exe) se met à jour tout seul depuis GitHub : téléchargement en arrière-plan, installation au prochain redémarrage.</span></div>
             <div class="toggle ${s.autoUpdate !== false ? 'on' : ''}" data-act="tg-setting" data-k="autoUpdate"></div></div>
+          <div class="setrow"><div class="st"><b>L’installer la nuit</b><span>Vers minuit et demi, une fois les comptes fermés et si rien n’est en cours, GB s’installe et se relance tout seul.</span></div>
+            <div class="toggle ${s.majNuit !== false ? 'on' : ''}" data-act="tg-setting" data-k="majNuit"></div></div>
         </div>
 
         <!-- 2.9.90 : card Recours Vinted — modèle de texte + URL de la page de contestation -->
@@ -1602,6 +1610,8 @@ const ACTIONS = {
   'import-menu': (el) => openMenu(el, [{ label: 'Depuis Brave ou Scalency…', icon: 'download', run: () => ACTIONS['brave-import']() }, { label: 'Des connexions (cookies)…', icon: 'upload', run: () => ACTIONS['cookie-import']() }]),
   'bulk-gestes': (el) => { const ids = [...S.selected]; openMenu(el, [{ header: `${ids.length} profil(s)` }, { label: 'Recharger Vinted', icon: 'refresh', run: () => runLot('vinted', ids) }, { label: 'Relancer DotB', icon: 'bolt', run: () => runLot('dotb', ids) }, { label: 'Libérer la RAM', icon: 'cpu', run: () => runLot('ram', ids) }]); },
   case: (el) => { const p = prof(el.dataset.id); if (!p) return; if (p.banned) return ACTIONS['filter-banned'](); if (p.open) return ACTIONS.show(el); if (!p.launching) openProfiles([p.id]); },
+  'oublies-fermer': async () => { const ids = [...(S.data.oublies || [])]; await gb.invoke('profile:close', ids); toast(`${ids.length} profil(s) fermé(s)`, 'ok'); },
+  'oublies-garder': () => gb.invoke('oublies:garder'),
   'lot-stop': () => gb.invoke('lot:stop'),
   'lot-vu': () => { const l = S.data.lot; S.lotVu = l.label + l.total + l.bad.join(); render(); },
   show: async (el) => { const r = await gb.invoke('profile:show', el.dataset.id); if (r && r.ok === false) toast(r.error || 'Impossible d’afficher', 'err'); },

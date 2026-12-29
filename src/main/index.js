@@ -240,6 +240,8 @@ function publicState({ withLogs = true } = {}) {
     lot: lot && { on: lot.on, geste: lot.geste, label: lot.label, total: lot.total, n: lot.n, now: lot.now, bad: lot.bad },
     repairs: repair.last,
     file: [...openQueue],
+    ramP: ramCache.data,
+    oublies: oublies.filter((id) => openSet.has(id)),
     dotbInstalling,
     dotbActivity: store.dotbActivity || {},
     dotbOverview: store.dotbOverview || null,
@@ -2997,47 +2999,64 @@ async function dotbWatch() {
 
 // ── RAM utilisée par chaque profil (Windows) ──────────
 let ramCache = { at: 0, data: {} }, ramPending = null;
-function measureRam() {
-  return new Promise((resolve) => {
-    if (process.platform === 'darwin') {
-      // macOS : ps aux pour mesurer la RAM des processus Brave/Chrome
-      const child = spawn('ps', ['aux']);
-      let out = '';
-      child.stdout.on('data', (d) => { out += d; });
-      child.on('exit', () => {
-        const data = {};
-        for (const line of out.split('\n')) {
-          if (!line.includes('Brave') && !line.includes('Chrome') && !line.includes('Google Chrome')) continue;
-          const cols = line.trim().split(/\s+/);
-          if (cols.length < 11) continue;
-          const rss = (Number(cols[5]) || 0) * 1024; // RSS en KB -> bytes
-          const cmd = cols.slice(10).join(' ');
-          const p = store.profiles.find((x) => cmd.includes(x.dir));
-          if (p) data[p.id] = (data[p.id] || 0) + rss;
-        }
-        resolve(data);
-      });
-      child.on('error', () => resolve({}));
-      return;
-    }
-    if (process.platform !== 'win32') return resolve({});
-    const ps = "Get-CimInstance Win32_Process -Filter \"Name='brave.exe' OR Name='chrome.exe'\" | ForEach-Object { $_.CommandLine + '|' + $_.WorkingSetSize }";
-    const child = spawn('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], { windowsHide: true });
-    let out = '';
-    child.stdout.on('data', (d) => { out += d; });
-    child.on('exit', () => {
-      const data = {};
-      for (const line of out.split(/\r?\n/)) {
-        const i = line.lastIndexOf('|');
-        if (i < 0) continue;
-        const cmd = line.slice(0, i), ws = Number(line.slice(i + 1)) || 0;
-        const p = store.profiles.find((x) => cmd.includes(x.dir));
-        if (p) data[p.id] = (data[p.id] || 0) + ws;
-      }
-      resolve(data);
-    });
-    child.on('error', () => resolve({}));
-  });
+async function measureRam() {
+  const dirs = {}; for (const id of openSet) { const p = findProfile(id); if (p) dirs[id] = udir(p); }
+  const m = await optimize.ramByProfile(dirs).catch(() => ({})), out = {};
+  for (const [id, v] of Object.entries(m)) out[id] = v.ram;
+  return out;
+}
+async function ramFraiche(max = 25000) {
+  if (Date.now() - ramCache.at > max) { // une seule mesure à la fois (chaque mesure lance un PowerShell)
+    ramPending = ramPending || measureRam().finally(() => { ramPending = null; });
+    const data = await ramPending; ramCache = { at: Date.now(), data }; broadcast();
+  }
+  return ramCache.data;
+}
+
+// ── Profils oubliés : pas un compte de vente, ouverts depuis 2 h sans que rien ne bouge ──
+const immobile = new Map(); // id → { urls, at, dit }
+let oublies = [];
+const compteDeVente = (p) => !p.banned && !!(p.dotbAccountId || (p.vinted && p.vinted.login));
+async function chercherOublies(now = Date.now()) {
+  for (const id of [...immobile.keys()]) if (!openSet.has(id)) immobile.delete(id);
+  const l = [];
+  for (const id of openSet) {
+    const p = findProfile(id);
+    if (!p || p.sourcing || compteDeVente(p) || busy.has(id) || launching.has(id) || headlessIds.has(id)) { immobile.delete(id); continue; }
+    const u = await urlsDe(p).catch(() => null); if (u == null) continue;
+    const v = immobile.get(id);
+    if (!v || v.urls !== u) { immobile.set(id, { urls: u, at: now, dit: false }); continue; }
+    if (now - v.at >= 2 * 3600e3 && !v.garder) l.push(p);
+  }
+  const neufs = l.filter((p) => !immobile.get(p.id).dit);
+  oublies = l.map((p) => p.id);
+  if (neufs.length) {
+    const ram = await ramFraiche().catch(() => ({})), go = l.reduce((a, p) => a + (ram[p.id] || 0), 0) / 1073741824;
+    neufs.forEach((p) => { immobile.get(p.id).dit = true; });
+    notify('Profils oubliés', `${l.map((p) => `${pcode(p)} ${p.name}`).join(', ')} : ouvert${l.length > 1 ? 's' : ''} depuis plus de 2 h sans rien faire${go >= 0.1 ? ` (${go.toFixed(1).replace('.', ',')} Go de RAM)` : ''}. Tu peux les fermer avec /fermer ou depuis GB Browser.`);
+  }
+  broadcast();
+}
+
+// ── Mise à jour la nuit : comptes fermés, plus rien en cours, GB s'installe et revient tout seul ──
+let majCherche = '';
+function majDeNuit() {
+  if (!updater || store.settings.autoUpdate === false || store.settings.majNuit === false) return;
+  const h = parisNow(), d = today();
+  const heure = nightOn() ? h.h < 4 && (h.h > 0 || h.m >= 20) && store.nightStartedDay === d && store.recoursDay === d : h.h === 3;
+  if (!heure || nightRunning || suiviBusy || busy.size || launching.size || openQueue.size || (lot && lot.on)) return;
+  if (updateState.status !== 'ready') { if (majCherche !== d) { majCherche = d; updater.checkForUpdates().catch(() => {}); } return; }
+  const v = updateState.version, m = store.majNuit && store.majNuit.v === v ? store.majNuit : { v, n: 0 };
+  if (m.n >= 2) return; // deux essais ratés : on n'insiste pas, l'installation à la main reste possible
+  store.majNuit = { v, n: m.n + 1, at: new Date().toISOString() }; save(); flushSave();
+  log(`Mise à jour de nuit : installation de GB Browser ${v}`, 'info');
+  forceQuit = true;
+  updater.quitAndInstall(true, true); // silencieux, puis GB se relance
+}
+function bilanMajNuit() {
+  const m = store.majNuit; if (!m || m.dit) return;
+  if (m.v === app.getVersion()) { m.dit = true; save(); notify('Mise à jour installée', `GB Browser ${m.v} s’est installé pendant la nuit.`); }
+  else if (m.n >= 2) { m.dit = true; save(); notify('Mise à jour installée', `GB Browser ${m.v} n’a pas pu s’installer la nuit : clique sur « Installer » dans GB Browser.`); }
 }
 
 // ── Connexion Vinted (cookies d'authentification) ─────
@@ -4728,12 +4747,7 @@ function setupIPC() {
     return p.fp;
   });
   handle('sys:ram', async () => {
-    if (Date.now() - ramCache.at > 25000) {
-      // une seule mesure à la fois (chaque mesure lance un PowerShell)
-      ramPending = ramPending || measureRam().finally(() => { ramPending = null; });
-      const data = await ramPending;
-      ramCache = { at: Date.now(), data };
-    }
+    await ramFraiche();
     return { profiles: ramCache.data, total: os.totalmem(), free: os.freemem() };
   });
 
@@ -4955,7 +4969,7 @@ function setupIPC() {
 
   // Paramètres
   handle('settings:save', (data = {}) => {
-    const allowed = ['browserPath', 'browserEngine', 'profilesDir', 'startUrl', 'gbUrl', 'theme', 'dotbToken', 'proxyTimeout', 'warmIntensity', 'warmPaused', 'closeWelcome', 'scalencyDir', 'startUrls', 'fpEnabled', 'notify', 'ecoRam', 'lightMode', 'uiPriority', 'closeToTray', 'autoWarm', 'allow3pCookies', 'autoPrudence', 'memorySaver', 'autoUpdate', 'morningCheck', 'pubAlert', 'gbKey', 'vintedIcon', 'shieldsOffVinted', 'autoStart', 'nightlyRestart', 'shieldsOffAll', 'nightShein', 'autoRaise', 'dotbRange', 'nightWarm', 'sourcingEdge', 'recoursUrl', 'recoursTemplate', 'autoRepair', 'autoOptim'];
+    const allowed = ['browserPath', 'browserEngine', 'profilesDir', 'startUrl', 'gbUrl', 'theme', 'dotbToken', 'proxyTimeout', 'warmIntensity', 'warmPaused', 'closeWelcome', 'scalencyDir', 'startUrls', 'fpEnabled', 'notify', 'ecoRam', 'lightMode', 'uiPriority', 'closeToTray', 'autoWarm', 'allow3pCookies', 'autoPrudence', 'memorySaver', 'autoUpdate', 'morningCheck', 'pubAlert', 'gbKey', 'vintedIcon', 'shieldsOffVinted', 'autoStart', 'nightlyRestart', 'shieldsOffAll', 'nightShein', 'autoRaise', 'dotbRange', 'nightWarm', 'sourcingEdge', 'recoursUrl', 'recoursTemplate', 'autoRepair', 'autoOptim', 'majNuit'];
     for (const k of allowed) if (k in data) store.settings[k] = data[k];
     if ('profilesDir' in data) {
       store.settings.profilesDir = data.profilesDir || DEFAULT_PROFILES_DIR;
@@ -4971,6 +4985,7 @@ function setupIPC() {
   handle('gb:push', () => gbPush(true));
 
   // Historique 24 h
+  handle('oublies:garder', () => { for (const id of oublies) { const v = immobile.get(id); if (v) v.garder = true; } oublies = []; broadcast(); return true; });
   handle('mur:shot', (id) => murShot(id));
   handle('mur:geste', async (id, geste) => { const p = findProfile(id); return p ? { ok: true, result: await doGeste(p, geste) } : { ok: false, error: 'Profil introuvable' }; });
   handle('lot:run', (geste, ids) => runLot(geste, ids));
@@ -5140,6 +5155,10 @@ app.whenReady().then(() => {
   setInterval(() => dotbWatch().catch(() => {}), 180000);
   setInterval(() => repair.tick().then(broadcast).catch(() => {}), 180000);
   setInterval(() => { menageSourcing().catch(() => {}); fermerApresWarm().catch(() => {}); }, 60e3);
+  setInterval(() => { if (openSet.size) ramFraiche(240e3).catch(() => {}); }, 5 * 60e3);
+  setInterval(() => chercherOublies().catch(() => {}), 10 * 60e3);
+  setInterval(() => { try { majDeNuit(); } catch (e) { log(`Mise à jour de nuit : ${e.message}`, 'warn'); } }, 5 * 60e3);
+  setTimeout(bilanMajNuit, 60e3);
   setInterval(() => optimAuto().catch(() => {}), 2 * 3600e3);
   setInterval(() => pubWatch().catch(() => {}), 300000);
   setInterval(() => gbPush().catch(() => {}), 300000);

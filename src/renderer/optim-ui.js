@@ -17,7 +17,7 @@ async function loadTop() {
 }
 async function loadHist() { const h = await gb.invoke('optim:history').catch(() => null); if (Array.isArray(h)) { S.optim.hist = h; if (S.page === 'optim') render(); } }
 setInterval(() => { if (S.page === 'optim' && !document.hidden) loadHist(); }, 60000);
-window.openOptim = () => { loadOptim(true); loadHist(); if (!S.optim.top) loadTop(); };
+window.openOptim = () => { loadOptim(true); loadHist(); if (!S.optim.top) loadTop(); gb.invoke('sys:ram').catch(() => {}); };
 setInterval(() => { if (S.page === 'optim' && !document.hidden && !S.optim.busy) loadOptim(); }, 3000);
 
 function optStat(label, value, pct) {
@@ -37,6 +37,14 @@ function optAdvice(st) {
   return out;
 }
 
+/** RAM de chaque profil ouvert, du plus lourd au plus léger. */
+function ramCard() {
+  const m = S.data.ramP || {}, l = S.data.profiles.filter((p) => p.open && m[p.id]).sort((a, b) => m[b.id] - m[a.id]);
+  if (!l.length) return '';
+  const top = m[l[0].id], tot = l.reduce((a, p) => a + m[p.id], 0);
+  return `<div class="card table-card"><div class="card-head"><div><h3>RAM par profil</h3><div class="hs">${goOf(tot)} pour ${l.length} profil${l.length > 1 ? 's' : ''}, soit ${ramTxt(tot / l.length)} en moyenne</div></div></div>
+    <div class="ramp">${l.map((p) => `<div><b>${p.num}</b><span>${esc(p.name)}</span><i><u style="width:${Math.max(3, Math.round(100 * m[p.id] / top))}%"></u></i><em>${ramTxt(m[p.id])}</em><button class="btn sm ghost" data-act="close" data-id="${p.id}">Fermer</button></div>`).join('')}</div></div>`;
+}
 window.pageOptim = function pageOptim() {
   const o = S.optim, st = o.st, s = S.data.settings;
   if (!st) return `${head('Optimisation', 'Vitesse de GB Browser et du VPS')}<div class="page-body"><div class="card opt-advice">Analyse de la machine…</div></div>`;
@@ -76,11 +84,11 @@ window.pageOptim = function pageOptim() {
         <div class="setrow"><div class="st"><b>Caches des profils fermés</b><span>Libère du disque. Les pages se rechargent un peu plus lentement la première fois.</span></div>
           <button class="btn sm" data-act="opt-clean" ${busy ? 'disabled' : ''}>${o.busy === 'clean' ? '<span class="spin"></span>' : ''}Vider</button></div>
       </div>
-      <div class="card table-card">
+      <div style="display:flex;flex-direction:column;gap:16px;min-width:0">${ramCard()}<div class="card table-card">
         <div class="card-head"><div><h3>Ce qui consomme le plus</h3></div><div class="ha"><button class="btn sm" data-act="opt-top" ${o.topBusy ? 'disabled' : ''}>${o.topBusy ? '<span class="spin"></span>' : ic('refresh')}Mesurer</button></div></div>
         ${o.top && o.top.length ? `<table><thead><tr><th>Programme</th><th>Processeur</th><th>RAM</th></tr></thead><tbody>${o.top.map((x) => `<tr><td>${esc(PROC_NAMES[x.name] || x.name)}${x.n > 1 ? ` <span class="muted">×${x.n}</span>` : ''}</td><td>${String(x.cpu).replace('.', ',')} %</td><td>${goOf(x.ram)}</td></tr>`).join('')}</tbody></table>`
           : `<div class="opt-advice">${o.topBusy ? 'Mesure en cours…' : sys.supported ? 'Clique sur Mesurer.' : 'Disponible sous Windows.'}</div>`}
-      </div>
+      </div></div>
     </div>
   </div>`;
 };

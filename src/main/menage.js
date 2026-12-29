@@ -2,7 +2,7 @@
 // Onglets du profil Sourcing : l'extension en ouvre un par article et ne les referme pas toujours. Pur (testé).
 const MAX = 3, CALME = 4 * 60e3, PRESSE = 60e3;
 // Jamais fermés : le panier et la commande en cours, les pages de connexion, les pages de l'extension elle-même
-const GARDER = /^(chrome-extension|extension|edge|chrome|devtools):|\/(cart|checkout|order|orders|user|login|payment)(\/|\?|$)|\/user\/auth/i;
+const GARDER = /^(chrome-extension|extension|edge|chrome|devtools):|\/(cart|checkout|order|orders|user|login|payment)(\/|\?|$)|\/user\/auth|\/risk\//i; // /risk/ : vérification SHEIN, l'extension la laisse ouverte pour l'utilisateur
 
 /** vus : Map(id → { url, at }) tenue d'un passage à l'autre. Rend les onglets à fermer. */
 function aFermer(pages, vus, now, affiche = null) {

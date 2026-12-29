@@ -50,6 +50,25 @@ async function topProcesses() {
   const { out } = await run('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], 30000);
   return groupProcesses(out, os.cpus().length);
 }
+/** RAM réelle (privée) de chaque profil : son navigateur et tous ses processus enfants. dirs : { id → dossier du profil } */
+async function ramByProfile(dirs) {
+  if (WIN) {
+    const q = "$w=@{}; Get-CimInstance Win32_PerfFormattedData_PerfProc_Process | ForEach-Object { $w[[int]$_.IDProcess]=$_.WorkingSetPrivate }; Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' OR Name='brave.exe' OR Name='msedge.exe'\" | ForEach-Object { [string]$_.ProcessId+'|'+$_.ParentProcessId+'|'+$w[[int]$_.ProcessId]+'|'+$_.CommandLine }";
+    const { out } = await run('powershell', ['-NoProfile', '-NonInteractive', '-Command', q], 40000);
+    return sumByProfile(out.split(/\r?\n/).map((l) => /^(\d+)\|(\d+)\|(\d*)\|(.*)$/.exec(l)).filter(Boolean).map((m) => ({ pid: +m[1], ppid: +m[2], ram: +m[3] || 0, cmd: m[4] })), dirs);
+  }
+  const { out } = await run('ps', ['-axww', '-o', 'pid=,ppid=,rss=,args='], 15000);
+  return sumByProfile(out.split('\n').map((l) => /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(.*)$/.exec(l)).filter((m) => m && /chrome|brave|edge/i.test(m[4])).map((m) => ({ pid: +m[1], ppid: +m[2], ram: m[3] * 1024, cmd: m[4] })), dirs);
+}
+function sumByProfile(ps, dirs) {
+  const by = new Map(ps.map((p) => [p.pid, p])), l = Object.entries(dirs), out = {};
+  const direct = (p) => { const f = l.find(([, d]) => { const i = p.cmd.toLowerCase().indexOf(d.toLowerCase()); return i >= 0 && !/[\w-]/.test(p.cmd[i + d.length] || ''); }); return f && f[0]; };
+  for (const p of ps) {
+    let id = null; for (let x = p, n = 0; x && !id && n < 8; x = by.get(x.ppid), n++) id = direct(x);
+    if (id) { const o = (out[id] = out[id] || { ram: 0, n: 0 }); o.ram += p.ram; o.n++; }
+  }
+  return out;
+}
 function groupProcesses(out, cores) {
   const by = new Map();
   for (const line of out.split(/\r?\n/)) {
@@ -151,4 +170,4 @@ async function cleanCaches(dirs, stillClosed = () => true) {
 const P = os.constants.priority;
 function setPriority(pid, level) { try { if (pid) os.setPriority(pid, P[level]); return true; } catch { return false; } }
 
-module.exports = { readDefender, defenderCalm, cpuPercent, cpuMeter, disk, waitCalm, topProcesses, groupProcesses, readSystem, applySystem, restoreSystem, cleanCaches, setPriority };
+module.exports = { ramByProfile, sumByProfile, readDefender, defenderCalm, cpuPercent, cpuMeter, disk, waitCalm, topProcesses, groupProcesses, readSystem, applySystem, restoreSystem, cleanCaches, setPriority };
