@@ -1857,6 +1857,96 @@ async function gbCommandsTick() {
   gbCmdBusy = true;
   try {
     for (const c of r.commands) {
+      // 2.9.99 — Contrôle à distance (Raphaël, 29/12) : gestes déclenchés depuis le dashboard SaaS /controle.
+      // 6 gestes : capture (screenshot), vinted (recharge), dotb (relance auto), relancer (close+open),
+      // ram (ferme les onglets inutiles), warm (lance un warm de 10 min). Résultat renvoyé via POST /api/gb/commands.
+      if (c.action === 'distance') {
+        const p = resolveProfiles(c.profils)[0];
+        const geste = String(c.geste || '');
+        let ok = false, result = '';
+        try {
+          if (!p) { result = 'profil introuvable'; }
+          else if (geste === 'vinted') {
+            if (!(await portAlive(portOf(p)))) {
+              const r = await openProfile(p.id, { url: 'https://www.vinted.fr/' });
+              if (!r.ok) throw new Error(r.error);
+              ok = true; result = 'profil ouvert sur Vinted';
+            } else {
+              const cdp = await CDP.forPort(portOf(p));
+              try {
+                const { targetInfos } = await cdp.send('Target.getTargets');
+                const t = targetInfos.find((x) => x.type === 'page' && /vinted\./i.test(x.url || ''));
+                if (t) {
+                  const { sessionId } = await cdp.send('Target.attachToTarget', { targetId: t.targetId, flatten: true });
+                  await cdp.send('Page.reload', {}, sessionId).catch(() => {});
+                  await cdp.send('Target.detachFromTarget', { sessionId }).catch(() => {});
+                  ok = true; result = 'Vinted rechargé';
+                } else {
+                  const { targetId } = await cdp.send('Target.createTarget', { url: 'https://www.vinted.fr/' });
+                  await cdp.send('Target.activateTarget', { targetId }).catch(() => {});
+                  ok = true; result = 'Vinted ouvert (aucun onglet trouvé)';
+                }
+              } finally { cdp.close(); }
+            }
+          } else if (geste === 'dotb') {
+            if (!(await portAlive(portOf(p)))) { result = 'profil fermé — rouvre-le d\'abord'; }
+            else { const rr = await runDotbAuto(p.id, { force: true }); ok = !!rr.ok; result = ok ? 'DotB relancé' : (rr.error || 'erreur DotB'); }
+          } else if (geste === 'relancer') {
+            if (openSet.has(p.id) || launching.has(p.id)) await closeProfile(p.id, { quiet: true, keepInList: true });
+            await sleep(3000);
+            const rr = await openProfile(p.id, { force: true });
+            ok = !!rr.ok; result = ok ? 'profil relancé' : (rr.error || 'erreur relance');
+          } else if (geste === 'ram') {
+            if (!(await portAlive(portOf(p)))) { result = 'profil fermé'; }
+            else {
+              const cdp = await CDP.forPort(portOf(p));
+              try {
+                const { targetInfos } = await cdp.send('Target.getTargets');
+                let closed = 0;
+                for (const t of targetInfos) {
+                  if (t.type !== 'page') continue;
+                  if (/^(about:blank|chrome:\/\/newtab|chrome:\/\/new-tab-page|chrome-search:)/.test(t.url || '') || !t.url) {
+                    await cdp.send('Target.closeTarget', { targetId: t.targetId }).catch(() => {});
+                    closed++;
+                  }
+                }
+                ok = true; result = `${closed} onglet(s) vide(s) fermé(s)`;
+              } finally { cdp.close(); }
+            }
+          } else if (geste === 'warm') {
+            if (busy.has(p.id)) { result = `profil occupé (${busy.get(p.id)})`; }
+            else { const rr = await warmProfile(p.id, { intensity: 'court', closeAfter: false, focus: 'vinted', minutes: 10 }); ok = !!rr.ok; result = ok ? 'warm lancé (10 min)' : (rr.error || 'erreur warm'); }
+          } else if (geste === 'capture') {
+            if (!(await portAlive(portOf(p)))) { result = 'profil fermé'; }
+            else {
+              const cdp = await CDP.forPort(portOf(p));
+              try {
+                const { targetInfos } = await cdp.send('Target.getTargets');
+                const t = targetInfos.find((x) => x.type === 'page' && /vinted\./i.test(x.url || '')) || targetInfos.find((x) => x.type === 'page' && !/^(about:|chrome:)/.test(x.url || ''));
+                if (!t) { result = 'aucune page visible'; }
+                else {
+                  const { sessionId } = await cdp.send('Target.attachToTarget', { targetId: t.targetId, flatten: true });
+                  const shot = await cdp.send('Page.captureScreenshot', { format: 'jpeg', quality: 70 }, sessionId).catch(() => null);
+                  await cdp.send('Target.detachFromTarget', { sessionId }).catch(() => {});
+                  if (!shot || !shot.data) { result = 'capture impossible'; }
+                  else {
+                    // Envoie l'image à /api/gb/screenshot avec le flag commande pour qu'elle reste en mémoire seulement (RGPD)
+                    const up = await fetch(`${base}/api/gb/screenshot`, {
+                      method: 'POST', headers,
+                      body: JSON.stringify({ commande: c.id, img: shot.data, note: t.url || '' }),
+                    }).then((x) => x.ok).catch(() => false);
+                    ok = !!up; result = up ? 'écran envoyé' : 'envoi au site échoué';
+                  }
+                }
+              } finally { cdp.close(); }
+            }
+          } else { result = `geste inconnu : ${geste}`; }
+        } catch (e) { result = `erreur : ${e.message}`.slice(0, 200); }
+        await fetch(`${base}/api/gb/commands`, { method: 'POST', headers, body: JSON.stringify({ id: c.id, ok, result }) }).catch(() => {});
+        log(`Contrôle à distance · ${p ? pcode(p) : '?'} · ${geste} → ${result}`, ok ? 'success' : 'warn');
+        broadcast();
+        continue;
+      }
       if (c.action === 'supprimer') {
         // 2.9.55 (Raphaël : « régler le ménage ») — annonces que DotB ne sait plus supprimer : GB Browser les supprime
         // lui-même sur Vinted, dans le profil du compte (page de l'annonce → Supprimer → confirmation), une par une.
