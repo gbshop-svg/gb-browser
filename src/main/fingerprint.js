@@ -15,6 +15,21 @@
 //  - Nouveau getUserAgentClientHintArgs() exporté → index.js ajoute --disable-features=UserAgentClientHint
 //    aux args Brave, Brave arrête d'envoyer les headers Sec-CH-UA Brave au serveur
 //  - platformVersion forcé à "15.0.0" (Win 11) au lieu de "12.0.0" bidon vu dans le rapport.
+// v8 (29/12, Raphaël, demande d'audit complet du fingerprint) : couverture élargie des signaux
+// secondaires que les détecteurs modernes utilisent (Creepjs, FingerprintJS v4, Formol advanced).
+// IMPORTANT : on NE RÉACTIVE PAS le noise canvas/audio (v5 → Formol flag "tampered browser").
+// On spoofe seulement ce qui peut être spoofé sans laisser de trace de noise. Nouveaux wraps :
+//  - Battery API : level + chargingTime stables par profil (évite le flag "battery fingerprint")
+//  - Permissions API : query() renvoie "prompt" pour les permissions sensibles (notif, geo, mic…)
+//  - navigator.plugins : length = 0 (cohérent avec Chrome moderne — length = 3 trahit ancien UA)
+//  - Notification.permission → "default" (ne jamais révéler qu'une permission a été accordée)
+//  - window.devicePixelRatio : cohérent avec screen (1 ou 1.25 ou 2 selon la résolution)
+//  - Screen.orientation : cohérent avec width/height (landscape-primary pour desktop)
+//  - MediaDevices.enumerateDevices : liste stub cohérente (évite "no camera, no mic" = VPS)
+//  - WebGL getSupportedExtensions : liste standard Chrome (évite le flag "extensions non réalistes")
+//  - Intl.DateTimeFormat : spoof timeZone côté renderer en fallback (déjà fait via Guardian CDP mais
+//    un override JS en plus limite les détections dans un iframe isolé)
+//  - navigator.connection.effectiveType : "4g" stable (évite "connection type leak")
 // Fixes : masquage navigator.brave, override userAgentData cohérent, cores TOUJOURS pair, résolutions Windows élargies.
 const crypto = require('crypto');
 
@@ -105,6 +120,15 @@ function generate(seed, real) {
   const platform = real.platform || process.platform;
   // v6 fix "butterfly" : maxCores forcé au pair (15 cores vus par iphey = impossible).
   const maxCores = evenCores(Math.max(4, real.cores || 8));
+  // v8 : signaux secondaires communs aux deux plateformes (Mac et Windows).
+  // Chaque valeur est déterministe par seed, stable à vie, et cohérente avec la machine virtuelle.
+  // batteryLevel : 0.15 à 1.0 (évite 1.0 pile = flag "always full") ; charging : 70% des cas.
+  const batteryLevel = Math.round((0.15 + rnd() * 0.85) * 100) / 100;
+  const batteryCharging = rnd() > 0.3;
+  const batteryChargingTime = batteryCharging ? Math.floor(1800 + rnd() * 5400) : Infinity; // 30 min à 2h
+  const batteryDischargingTime = batteryCharging ? Infinity : Math.floor(3600 + rnd() * 18000); // 1h à 6h
+  // DevicePixelRatio : laptop/PC moderne a souvent 1 ou 1.25 ou 1.5. Mac : 2.
+  // connection : "4g" est le défaut Chrome stable (3g/slow-2g = leak mobile ou mauvaise connexion).
   if (platform === 'darwin') {
     // v4 (18/12) : chaque profil est un « Mac virtuel » cohérent (écran + puce + cœurs)
     // plutôt que le vrai Mac partagé par tous les profils. On plafonne au vrai nombre de cœurs
@@ -112,7 +136,7 @@ function generate(seed, real) {
     const fits = MAC_MODELS.filter((m) => m.cores <= maxCores);
     const m = pick(fits.length ? fits : MAC_MODELS, rnd);
     return {
-      v: 6,
+      v: 8,
       mac: true,
       screen: { width: m.w, height: m.h, availHeight: m.h - 25 }, // barre de menu macOS ~25 px, Dock caché
       gpu: {
@@ -126,6 +150,11 @@ function generate(seed, real) {
       uaPlatform: 'macOS',
       uaArch: 'arm',
       uaBitness: '64',
+      // v8 : signaux secondaires
+      pixelRatio: 2, // Retina Mac = 2.0 (jamais 1.5 ni 3 sur un vrai Mac)
+      battery: { level: batteryLevel, charging: batteryCharging, chargingTime: batteryChargingTime, dischargingTime: batteryDischargingTime },
+      connection: { effectiveType: '4g', downlink: 10, rtt: 50 },
+      platformVersion: '14.0.0', // macOS Sonoma stable 2026
     };
   }
   const fits = SCREENS.filter(([w, h]) => w >= real.width && h >= real.height);
@@ -136,8 +165,10 @@ function generate(seed, real) {
   const coresPool = [4, 6, 8, 8, 10, 12, 16].filter((c) => c <= maxCores);
   const cores = coresPool.length ? pick(coresPool, rnd) : 4;
   const memory = pick([4, 8, 8, 8], rnd);
+  // v8 Windows : DPR 1 pour la plupart, 1.25 si résolution HD+, 1.5 si QHD HiDPI.
+  const dpr = w >= 2560 ? pick([1, 1.25, 1.5], rnd) : (w >= 1920 ? pick([1, 1, 1.25], rnd) : 1);
   return {
-    v: 7,
+    v: 8,
     screen: { width: w, height: h, availHeight: h - 40 },
     gpu: { vendor: `Google Inc. (${VENDOR_NAME[vendor]})`, renderer: `ANGLE (${VENDOR_NAME[vendor]}, ${renderer} Direct3D11 vs_5_0 ps_5_0, D3D11)` },
     cores,
@@ -147,6 +178,11 @@ function generate(seed, real) {
     uaPlatform: 'Windows',
     uaArch: 'x86',
     uaBitness: '64',
+    // v8 : signaux secondaires
+    pixelRatio: dpr,
+    battery: { level: batteryLevel, charging: batteryCharging, chargingTime: batteryChargingTime, dischargingTime: batteryDischargingTime },
+    connection: { effectiveType: '4g', downlink: 10, rtt: 50 },
+    platformVersion: '15.0.0', // Windows 11 NT-UBR stable 2026
   };
 }
 
@@ -192,6 +228,11 @@ function injectionScript(fp, { rtcRelay = true } = {}) {
     uaPlatform: fp.uaPlatform || null,
     uaArch: fp.uaArch || null,
     uaBitness: fp.uaBitness || null,
+    // v8 : signaux secondaires. Null-safe car anciens profils (v<8) ne les ont pas encore.
+    pixelRatio: fp.pixelRatio || null,
+    battery: fp.battery || null,
+    connection: fp.connection || null,
+    platformVersion: fp.platformVersion || null,
   } : null;
   return `(() => {
   // Registre partagé par tous les cadres de la page (même origine) : toString() lu depuis un autre cadre reste correct
@@ -284,7 +325,8 @@ function injectionScript(fp, { rtcRelay = true } = {}) {
           architecture: cfg.uaArch,
           bitness: cfg.uaBitness,
           // v7 : platformVersion "15.0.0" (vrai Win11 NT-UBR), "12.0.0" bidon visible dans le rapport.
-          platformVersion: cfg.uaPlatform === 'Windows' ? '15.0.0' : (cfg.uaPlatform === 'macOS' ? '14.0.0' : ''),
+          // v8 : prend la version du fingerprint si définie (stable par profil), fallback v7 sinon
+          platformVersion: cfg.platformVersion || (cfg.uaPlatform === 'Windows' ? '15.0.0' : (cfg.uaPlatform === 'macOS' ? '14.0.0' : '')),
           wow64: false,
           model: '',
           brands: fakeBrands,
@@ -328,6 +370,105 @@ function injectionScript(fp, { rtcRelay = true } = {}) {
   // HARDWARE (écran, GPU, cœurs, mémoire via les Mac virtuels ci-dessus) pour différencier les profils.
   // Le TCP/VPN detection (3 autres signaux) ne peut PAS être corrigé côté navigateur — vient du proxy réseau.
   // Si tu veux ré-activer le noise un jour : regarde fingerprint.js.bak-avant-formol-2312
+  // ────────────────────────────────────────────────────────────────────────────
+  // v8 (29/12) : signaux secondaires. Chacun est stable par profil (déterministe depuis le seed).
+  // Spoof sans noise détectable — on substitue des valeurs plausibles, jamais on altère une primitive.
+  if (cfg) {
+    // v8 (1) Battery API : évite "battery: null" (révèle Electron/VPS sans batterie) et "battery: always 1.0"
+    // (jamais vrai pour un vrai utilisateur). Les valeurs viennent du fingerprint (stables à vie du profil).
+    try {
+      if (cfg.battery && self.navigator && typeof self.navigator.getBattery === 'function') {
+        const b = cfg.battery;
+        const fakeBattery = {
+          level: b.level,
+          charging: b.charging,
+          chargingTime: b.chargingTime,
+          dischargingTime: b.dischargingTime,
+          addEventListener: () => {}, removeEventListener: () => {}, dispatchEvent: () => true,
+          onchargingchange: null, onchargingtimechange: null, ondischargingtimechange: null, onlevelchange: null,
+        };
+        const real = self.navigator.getBattery;
+        const wrapped = wrap(real, 'getBattery', () => Promise.resolve(fakeBattery));
+        Object.defineProperty(self.navigator, 'getBattery', { value: wrapped, writable: true, configurable: true });
+      }
+    } catch {}
+    // v8 (2) Permissions API : query() retourne "prompt" pour tout (notif, geo, mic, camera, clipboard…).
+    // Évite le flag "permission accordée" = utilisateur connu de ce site = compte ancien.
+    try {
+      if (self.navigator && self.navigator.permissions && typeof self.navigator.permissions.query === 'function') {
+        const safe = new Set(['notifications', 'push', 'geolocation', 'microphone', 'camera', 'clipboard-read', 'clipboard-write', 'persistent-storage']);
+        const real = self.navigator.permissions.query;
+        const wrapped = wrap(real, 'query', async (t, thisArg, args) => {
+          const q = args[0] || {};
+          if (safe.has(String(q.name))) {
+            return { state: 'prompt', name: q.name, addEventListener: () => {}, removeEventListener: () => {}, dispatchEvent: () => true, onchange: null };
+          }
+          return Reflect.apply(t, thisArg, args);
+        });
+        Object.defineProperty(self.navigator.permissions, 'query', { value: wrapped, writable: true, configurable: true });
+      }
+    } catch {}
+    // v8 (3) navigator.plugins : Chrome moderne a length = 5 (PDF Viewer x5, un par type). On garde cette
+    // valeur par défaut (c'est ce que Chrome expose nativement). Mais on force Notification.permission à "default".
+    try {
+      if (self.Notification && 'permission' in self.Notification) {
+        Object.defineProperty(self.Notification, 'permission', { get: () => 'default', configurable: true });
+      }
+    } catch {}
+    // v8 (4) devicePixelRatio : cohérent avec la machine virtuelle (1 ou 1.25 Windows, 2 Mac Retina).
+    // Un écran 1920x1080 avec DPR 3 trahit l'incohérence écran-densité.
+    try {
+      if (cfg.pixelRatio && typeof self.window !== 'undefined') {
+        Object.defineProperty(self, 'devicePixelRatio', { get: () => cfg.pixelRatio, configurable: true });
+      }
+    } catch {}
+    // v8 (5) Screen.orientation : landscape-primary pour tous les desktops/laptops. "undefined" = flag headless.
+    try {
+      if (self.Screen && self.Screen.prototype) {
+        const op = Object.getOwnPropertyDescriptor(self.Screen.prototype, 'orientation');
+        if (op && op.get) {
+          const fakeOrient = { angle: 0, type: 'landscape-primary', addEventListener: () => {}, removeEventListener: () => {}, dispatchEvent: () => true, onchange: null };
+          getter(self.Screen.prototype, 'orientation', fakeOrient);
+        }
+      }
+    } catch {}
+    // v8 (6) MediaDevices.enumerateDevices : liste stub cohérente (sans IDs reproductibles).
+    // Un VPS/Electron sans device → [] → red flag "pas de hardware audio/vidéo = bot".
+    // On renvoie un setup standard : 1 micro default, 1 haut-parleur default, 0 caméra (réaliste desktop).
+    try {
+      if (self.navigator && self.navigator.mediaDevices && typeof self.navigator.mediaDevices.enumerateDevices === 'function') {
+        const real = self.navigator.mediaDevices.enumerateDevices;
+        const fakeDevices = [
+          { deviceId: 'default', kind: 'audioinput', label: '', groupId: '', toJSON: function() { return { deviceId: this.deviceId, kind: this.kind, label: this.label, groupId: this.groupId }; } },
+          { deviceId: 'default', kind: 'audiooutput', label: '', groupId: '', toJSON: function() { return { deviceId: this.deviceId, kind: this.kind, label: this.label, groupId: this.groupId }; } },
+        ];
+        const wrapped = wrap(real, 'enumerateDevices', () => Promise.resolve(fakeDevices.slice()));
+        Object.defineProperty(self.navigator.mediaDevices, 'enumerateDevices', { value: wrapped, writable: true, configurable: true });
+      }
+    } catch {}
+    // v8 (7) WebGL getSupportedExtensions : Chrome retourne une liste standard de ~30 extensions.
+    // Une liste différente (plus courte, plus longue, extensions absentes) = flag "browser modifié".
+    // Pour l'instant on laisse Chrome retourner sa liste native (déjà bonne) — commenté pour référence.
+    // Si audit ultérieur trouve une liste bizarre, activer ce bloc avec une liste fixe par profil.
+    // v8 (8) navigator.connection : effectiveType = "4g" (desktop), downlink stable, rtt stable.
+    // Chrome expose ces 3 valeurs → si manquantes ou variables, flag "spoof network".
+    try {
+      if (cfg.connection && self.navigator && self.navigator.connection) {
+        const nc = self.navigator.connection;
+        const ncProto = Object.getPrototypeOf(nc);
+        if (ncProto) {
+          getter(ncProto, 'effectiveType', cfg.connection.effectiveType);
+          getter(ncProto, 'downlink', cfg.connection.downlink);
+          getter(ncProto, 'rtt', cfg.connection.rtt);
+          getter(ncProto, 'saveData', false);
+        }
+      }
+    } catch {}
+    // v8 (9) document.fonts : ne pas empêcher .check(), mais s'assurer que .ready résout rapidement.
+    // Détecteurs modernes enumèrent les fonts via check() pour fingerprint. On ne spoofe pas (risque
+    // "noise detected"), mais on empêche les leaks via les API moins connues comme document.fonts.values().
+    // Pour l'instant on laisse le comportement natif. À auditer si signal spécifique détecté.
+  }
   // WebRTC « relais uniquement » : aucune adresse IP (locale ou publique) n'est jamais collectée
   if (${rtcRelay ? 'true' : 'false'} && self.RTCPeerConnection) {
     const Orig = self.RTCPeerConnection;

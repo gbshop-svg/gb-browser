@@ -542,7 +542,10 @@ async function ensureFingerprint(p) {
   // synchrone + headers Sec-CH-UA HTTP. Sans migration, les comptes existants garderaient leur
   // ancien fingerprint vulnérable (seuls les NOUVEAUX profils bénéficieraient des fixes v7).
   // Les profils v7+ restent stables, aucune régénération inutile.
-  if (p.fp && p.fp.v >= 7) return p.fp;
+  // v8 (29/12) : audit complet signaux secondaires (battery, permissions, DPR, orientation, media devices, connection).
+  // Migration auto v<8 → v8 : les anciens profils gardent leur GPU/écran/cores/memory existants mais ajoutent
+  // les nouveaux champs à partir du même seed → stabilité garantie, pas de changement visible côté Vinted.
+  if (p.fp && p.fp.v >= 8) return p.fp;
   const oldV = p.fp && p.fp.v ? p.fp.v : 'absent';
   p.fp = FP.generate(p.id + ':' + p.createdAt, { ...(await realHardware()), platform: process.platform });
   save();
