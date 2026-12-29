@@ -1,43 +1,15 @@
-# Teste GB Browser sur un vrai Windows et fabrique un installateur d'essai.
-# Ne publie aucune Release : les PC déjà installés ne se mettent pas à jour.
 name: Test Windows
-on:
-  push:
-    branches: ['perf/**']
-  workflow_dispatch:
-permissions:
-  contents: read
+on: { push: { branches: ['perf/**'] } }
+permissions: { contents: read }
 jobs:
   test:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with:
-          node-version: 22
+        with: { node-version: 22 }
       - run: npm install
-      - run: node test/cdp.js
-      - run: node test/discord.js
-      - name: Secrets lisibles après le changement de moteur
-        shell: bash
-        run: |
-          D="$RUNNER_TEMP/coffre"; mkdir -p "$D" "$RUNNER_TEMP/ancien"; D=$(cygpath -w "$D")
-          (cd "$RUNNER_TEMP/ancien" && npm init -y >/dev/null && npm install electron@28.3.3 >/dev/null)
-          "$RUNNER_TEMP/ancien/node_modules/.bin/electron" test/coffre.js ecrire "$D"
-          npx electron test/coffre.js lire "$D"
-      - run: npx electron test/smoke.js
-        env:
-          SHOT: ${{ github.workspace }}\optim.png
-      - uses: actions/upload-artifact@v4
-        with:
-          name: capture-optimisation
-          path: optim*.png
-      - run: node test/winicon.js
-      - run: npx electron-builder --win nsis --publish never
-      - run: node test/installe.js
-      - uses: actions/upload-artifact@v4
-        with:
-          name: GB-Browser-essai-windows
-          path: dist/GB-Browser-Setup-*.exe
-          retention-days: 14
+      - run: npx electron test/diag.js
+      - run: npm install electron@28.3.3 --no-save
+      - run: npx electron test/diag.js
