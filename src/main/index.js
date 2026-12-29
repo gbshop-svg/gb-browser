@@ -1345,7 +1345,7 @@ async function closeProfile(id, { quiet = false, keepInList = false } = {}) {
       const c = await CDP.forPort(portOf(p));
       await c.send('Browser.close', {}, null, 5000).catch(() => {});
       c.close();
-      for (let i = 0; i < 16 && !closed; i++) { await sleep(300); closed = !(await portAlive(portOf(p))); }
+      for (let i = 0; i < 50 && !closed; i++) { await sleep(300); closed = !(await portAlive(portOf(p))); } // 15 s : coupé trop tôt, un profil lourd peut perdre sa session Vinted
     } catch {}
   }
   if (!closed) {
@@ -3013,14 +3013,51 @@ async function soignerVinted(id) {
   for (let i = 0; i < 20 && busy.has(id); i++) await sleep(30e3);
   if (!openSet.has(id) || p.banned || (nightOn() && inNight())) return;
   await refreshVinted(id); if (!perdu()) return;
-  if (busy.has(id)) return direDeconnecte(p);
-  log(`${pcode(p)} : déconnecté de Vinted → je ferme et rouvre le profil`, 'warn');
+  if (busy.has(id)) return aReconnecter(p);
+  const revenu = async (comment) => {
+    await refreshVinted(id); if (!(p.vinted && p.vinted.logged === true)) return false;
+    log(`${pcode(p)} : reconnecté à Vinted (${comment})`, 'success'); repair.note(p, `Reconnecté à Vinted (${comment})`, true); return true;
+  };
+  // 1) souvent, seule la session courte a expiré : recharger la page peut suffire à la renouveler
+  log(`${pcode(p)} : déconnecté de Vinted → je recharge la page`, 'warn');
+  await rechargerVinted(p).catch(() => {}); await sleep(25e3);
+  if (await revenu('page rechargée')) return;
+  if (!openSet.has(id) || busy.has(id)) return aReconnecter(p);
+  // 2) fermeture propre puis réouverture
+  log(`${pcode(p)} : toujours déconnecté → je ferme et rouvre le profil`, 'warn');
   await rouvrirProfil(id); await sleep(90e3);
-  await refreshVinted(id);
-  if (p.vinted && p.vinted.logged === true) { log(`${pcode(p)} : reconnecté à Vinted après réouverture`, 'success'); repair.note(p, 'Reconnecté à Vinted après réouverture', true); return; }
-  repair.note(p, 'Déconnecté de Vinted : à reconnecter à la main', false); direDeconnecte(p, true);
+  if (await revenu('profil rouvert')) return;
+  // 3) la page de connexion est laissée prête ; l'utilisateur n'a plus qu'à valider
+  aReconnecter(p); await ouvrirConnexion(p).catch(() => {});
 }
-function direDeconnecte(p, tente) { notify('Compte Vinted déconnecté', `${pcode(p)} ${p.name}${p.vinted && p.vinted.login ? ' (' + p.vinted.login + ')' : ''} n’est plus connecté à Vinted.${tente ? ' Fermé puis rouvert, sans succès : reconnecte-toi dans ce profil.' : ''}`); }
+const VINTED_CONNEXION = 'https://www.vinted.fr/member/signup/select_type';
+async function rechargerVinted(p) {
+  await withPage(p, async (c, pages) => {
+    const t = pages.find((x) => /^https:\/\/www\.vinted\.[a-z.]+\//.test(x.url) && !/\/items\/(new|\d+\/edit)/.test(x.url)); if (!t) return;
+    const { sessionId } = await c.send('Target.attachToTarget', { targetId: t.targetId, flatten: true });
+    await c.send('Page.reload', {}, sessionId, 15000);
+  });
+}
+/** Affiche la page de connexion Vinted dans le profil. GB n'y tape rien. */
+async function ouvrirConnexion(p) {
+  await withPage(p, async (c, pages) => {
+    const t = pages.find((x) => x.url.startsWith(VINTED_CONNEXION));
+    const targetId = t ? t.targetId : (await c.send('Target.createTarget', { url: VINTED_CONNEXION })).targetId;
+    await c.send('Target.activateTarget', { targetId });
+  });
+}
+function aReconnecter(p) {
+  p.aReconnecter = new Date().toISOString(); save(); broadcast();
+  repair.note(p, 'Déconnecté de Vinted : à reconnecter', false);
+  notify('À reconnecter à Vinted', `${pcode(p)} ${p.name} : rechargé puis rouvert, sans succès. Ouvre ce profil dans GB Browser et connecte-toi, DotB repartira tout seul.`);
+}
+/** Vinted confirme la connexion : on l'annonce et DotB redémarre. */
+function deRetour(p) {
+  delete p.aReconnecter; save(); broadcast();
+  log(`${pcode(p)} : reconnecté à Vinted`, 'success'); notify('Reconnecté à Vinted', `${pcode(p)} ${p.name} est de nouveau connecté.${p.dotbAuto ? ' Je relance DotB.' : ''}`);
+  if (p.dotbAuto && openSet.has(p.id)) setTimeout(() => runDotbAuto(p.id, { quiet: true }).catch(() => {}), 5000);
+}
+function direDeconnecte(p) { p.aReconnecter = new Date().toISOString(); save(); notify('Compte Vinted déconnecté', `${pcode(p)} ${p.name}${p.vinted && p.vinted.login ? ' (' + p.vinted.login + ')' : ''} n’est plus connecté à Vinted.`); }
 
 async function dotbWatch() {
   if (!store.settings.dotbToken) return;
@@ -3175,6 +3212,7 @@ async function refreshVinted(id) {
     const prev = p.vinted || {};
     p.vinted = { logged: res.logged, login: res.login || (res.logged === null ? prev.login : '') || '', how: res.how, at: new Date().toISOString() };
     if (p.vinted.login && !p.dotbAccountId) setTimeout(() => autoLinkDotb(), 0);
+    if (p.vinted.logged === true && p.aReconnecter) deRetour(p);
     if (prev.logged !== p.vinted.logged || prev.login !== p.vinted.login) {
       if (prev.logged !== false && p.vinted.logged === false && (prev.login || p.dotbAccountId)) {
         const soin = store.settings.autoRepair !== false && openSet.has(id) && !headlessIds.has(id) && !p.banned && !noDotbSessions.has(id) && vintedSoin.get(id) !== today() && !(nightOn() && inNight());
@@ -5056,6 +5094,11 @@ function setupIPC() {
   handle('gb:push', () => gbPush(true));
 
   // Historique 24 h
+  handle('vinted:connexion', async (id) => {
+    const p = findProfile(id); if (!p) return { ok: false, error: 'Profil introuvable' };
+    if (!openSet.has(id)) { const r = await openProfile(id, {}); if (r && !r.ok) return r; await waitAlive(portOf(p), 20000); await sleep(3000); }
+    await ouvrirConnexion(p); return { ok: true };
+  });
   handle('autos:relancer', async () => { for (const id of Object.keys(autosBad)) if (openSet.has(id) && !busy.has(id)) await runDotbAuto(id, { quiet: true }).catch(() => {}); setTimeout(() => dotbWatch().catch(() => {}), 60e3); return true; });
   handle('autos:voulu', () => { for (const [id, l] of Object.entries(autosBad)) { const p = findProfile(id); if (p) p.autosVoulu = [...new Set([...(p.autosVoulu || []), ...l])]; } autosBad = {}; save(); broadcast(); return true; });
   handle('oublies:garder', () => { for (const id of oublies) { const v = immobile.get(id); if (v) v.garder = true; } oublies = []; broadcast(); return true; });

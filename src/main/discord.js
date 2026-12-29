@@ -4,7 +4,7 @@ const HOOK_RE = /^https:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/api\/webh
 
 // Catégorie de chaque alerte, d'après son titre
 const CATS = {
-  crash: ['Profil planté', 'Profil relancé', 'Relance suspendue', 'Mode nuit', 'Ouverture incomplète', 'Profil bloqué', 'Vinted ne répond plus', 'Automatisation arrêtée'],
+  crash: ['Profil planté', 'Profil relancé', 'Relance suspendue', 'Mode nuit', 'Ouverture incomplète', 'Profil bloqué', 'Vinted ne répond plus', 'Automatisation arrêtée', 'À reconnecter à Vinted', 'Reconnecté à Vinted'],
   proxy: ['Proxy hors ligne', 'IP changée de pays', 'IP partagée entre comptes', 'Empreinte partagée'],
   account: ['Compte Vinted déconnecté', 'Restriction Vinted', 'Recours à envoyer'],
   recours: ['Compte banni à vie', 'Compte réhabilité', 'Recours accepté', 'Recours refusé', 'Recours : réponse à lire'],
