@@ -111,7 +111,7 @@ async function readDefender() {
 async function defenderCalm(on, backup) {
   const avant = await readDefender();
   if (!avant) return { ok: false, error: 'Windows Defender n’est pas là, ou un autre antivirus le remplace' };
-  const v = on ? { load: 20, low: true } : backup || { load: 50, low: false };
+  const v = on ? { load: avant.load > 0 && avant.load < 20 ? avant.load : 20, low: true } : backup || { load: 50, low: false };
   const set = `Set-MpPreference -ScanAvgCPULoadFactor ${Math.max(0, Math.min(100, parseInt(v.load, 10) || 0))} -EnableLowCpuPriority $${v.low ? 'true' : 'false'}`;
   const fait = async () => { const a = await readDefender(); return a && a.load === v.load && a.low === !!v.low ? a : null; };
   await ps(set);
