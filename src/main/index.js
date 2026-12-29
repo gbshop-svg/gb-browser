@@ -18,6 +18,7 @@ const { Guardian } = require('./guardian');
 const dotbauto = require('./dotbauto');
 const winicon = require('./winicon');
 const optimize = require('./optimize');
+const { Discord, LoadWatch, validUrl: validHook, DEFAULT_CATS } = require('./discord');
 
 app.disableHardwareAcceleration();
 
@@ -107,6 +108,7 @@ function newProfileObj(num, data = {}, dir) {
     name: data.name || `Profil ${num}`,
     notes: data.notes || '',
     tags: data.tags || [],
+    group: data.group || '',
     status: data.status || 'none',
     proxy: data.proxy || '',
     proxyTest: null,
@@ -210,7 +212,7 @@ function send(ch, data) {
 
 function publicState({ withLogs = true } = {}) {
   const b = browsers.detect(store.settings.browserPath);
-  const { dotbToken, gbKey, ...settings } = store.settings;
+  const { dotbToken, gbKey, discordHook, ...settings } = store.settings;
   return {
     profiles: store.profiles.map((p) => {
       const px = proxy.parseProxy(p.proxy);
@@ -240,7 +242,7 @@ function publicState({ withLogs = true } = {}) {
     dotbInstalling,
     dotbActivity: store.dotbActivity || {},
     dotbOverview: store.dotbOverview || null,
-    settings: { ...settings, hasDotbToken: !!dotbToken, hasGbKey: !!gbKey, gbLink: gbLinkState, systemDark: nativeTheme.shouldUseDarkColors },
+    settings: { ...settings, hasDotbToken: !!dotbToken, hasGbKey: !!gbKey, hasDiscord: !!discordHook, discordCats: { ...DEFAULT_CATS, ...(settings.discordCats || {}) }, gbLink: gbLinkState, systemDark: nativeTheme.shouldUseDarkColors },
     browser: b,
     relays: [...running.values()].filter((r) => r.relay).length,
     ...(withLogs ? { logs } : {}), // les lignes du journal arrivent déjà une par une (gb:log)
@@ -548,7 +550,21 @@ async function ensureFingerprint(p) {
 }
 
 // ── Notifications Windows ─────────────────────────────
+// Lien Discord chiffré par le système (DPAPI / Trousseau), lu une seule fois
+let hookCache = null;
+function discordUrl() {
+  const raw = store.settings.discordHook;
+  if (!raw) return '';
+  if (hookCache && hookCache.raw === raw) return hookCache.url;
+  let url = '';
+  try { url = safeStorage.decryptString(Buffer.from(raw, 'base64')); } catch {}
+  hookCache = { raw, url: validHook(url) ? url : '' };
+  return hookCache.url;
+}
+const discord = new Discord({ getUrl: discordUrl, getCats: () => store.settings.discordCats, machine: os.hostname(), log: (m, l) => log(m, l) });
+
 function notify(title, body) {
+  try { discord.alert(title, body); } catch {}
   if (store.settings.notify === false) return;
   try {
     if (!Notification.isSupported()) return;
@@ -3376,7 +3392,7 @@ async function ensureDotb(force = false) {
   broadcast();
   try {
     const buf = await downloadBuffer(exts.crxUrl(DOTB_EXT_ID));
-    if (existing) fs.rmSync(existing.path, { recursive: true, force: true });
+    // l'ancienne version n'est remplacée qu'une fois la nouvelle décompressée (voir installFromBuffer)
     const rec = await installExtension(buf, existing ? { existing } : { source: 'webstore', webstoreId: DOTB_EXT_ID });
     rec.core = 'dotb';
     rec.enabled = existing ? existing.enabled : true;
@@ -3655,8 +3671,8 @@ function createWindow() {
   mainWindow.loadFile(path.join(__dirname, '../renderer/index.html'));
   mainWindow.webContents.on('render-process-gone', (_, d) => log(`Interface plantée : ${d.reason}`, 'error'));
   mainWindow.webContents.on('preload-error', (_, p, e) => log(`Erreur preload : ${e.message}`, 'error'));
-  mainWindow.webContents.on('console-message', (_, level, message, line, source) => {
-    if (level >= 3) log(`Interface : ${message} (${path.basename(source || '')}:${line})`, 'error');
+  mainWindow.webContents.on('console-message', (e) => { // Electron 35+ : tout est dans l'évènement
+    if (e.level === 'error') log(`Interface : ${e.message} (${path.basename(e.sourceId || '')}:${e.lineNumber})`, 'error');
   });
   if (process.env.GB_SCREENSHOT) {
     mainWindow.webContents.once('did-finish-load', () => setTimeout(async () => {
@@ -3697,7 +3713,7 @@ function handle(ch, fn) {
   });
 }
 
-const PROFILE_FIELDS = ['name', 'notes', 'tags', 'status', 'proxy', 'dotbAccountId', 'dotbAccountLabel', 'startUrl', 'keepAlive', 'dotbAuto', 'autoWarm', 'sourcing'];
+const PROFILE_FIELDS = ['name', 'notes', 'tags', 'group', 'status', 'proxy', 'dotbAccountId', 'dotbAccountLabel', 'startUrl', 'keepAlive', 'dotbAuto', 'autoWarm', 'sourcing'];
 
 function setupIPC() {
   handle('gb:state', () => publicState());
@@ -3741,6 +3757,13 @@ function setupIPC() {
     save(); broadcast();
     if (syncChanged) sync.schedulePush(p);
     return p;
+  });
+  // Groupes : un profil est dans un seul groupe ; un groupe sans profil disparaît tout seul
+  handle('profile:setGroup', (ids, name) => {
+    const g = String(name || '').trim().slice(0, 40);
+    for (const id of ids || []) { const p = findProfile(id); if (p) p.group = g; }
+    save(); broadcast();
+    return true;
   });
   handle('profile:setStatus', (ids, status) => {
     const changed = [];
@@ -4311,6 +4334,21 @@ function setupIPC() {
   });
   handle('gb:push', () => gbPush(true));
 
+  // Alertes Discord
+  handle('discord:save', async (raw) => {
+    const url = String(raw || '').trim();
+    if (!validHook(url)) return { ok: false, error: 'Ce n’est pas un lien de webhook Discord' };
+    if (!safeStorage.isEncryptionAvailable()) return { ok: false, error: 'Le chiffrement du système est indisponible : lien non enregistré' };
+    const r = await discord.test(url);
+    if (!r.ok) return r;
+    store.settings.discordHook = safeStorage.encryptString(url).toString('base64');
+    save(); broadcast(); log('Alertes Discord activées', 'success');
+    return { ok: true };
+  });
+  handle('discord:test', async () => { const u = discordUrl(); return u ? discord.test(u) : { ok: false, error: 'Lien illisible sur ce PC : colle-le à nouveau' }; });
+  handle('discord:remove', () => { delete store.settings.discordHook; save(); broadcast(); log('Alertes Discord retirées'); return true; });
+  handle('discord:cat', (k, on) => { if (k in DEFAULT_CATS) { store.settings.discordCats = { ...(store.settings.discordCats || {}), [k]: !!on }; save(); broadcast(); } return true; });
+
   // Page Optimisation
   handle('optim:status', (o) => optimStatus(o || {}));
   handle('optim:top', () => optimize.topProcesses());
@@ -4438,6 +4476,9 @@ app.whenReady().then(() => {
   setTimeout(() => gbPush().catch(() => {}), 45000);
   setInterval(() => { if (store.settings.ecoRam !== false) purgeAll({ auto: true }).catch(() => {}); }, 20 * 60e3);
   setTimeout(() => refreshRealIp().then(checkConflicts).catch(() => {}), 8000);
+  // VPS saturé pendant 5 min → alerte
+  { const cpu = optimize.cpuMeter(), watch = new LoadWatch(notify); cpu();
+    setInterval(() => watch.sample(cpu(), Math.round(100 * (1 - os.freemem() / os.totalmem()))), 60e3); }
   setupUpdater();
   applyAutoStart();
   // 2.9.23 (25/11, Raphaël) : à CHAQUE lancement (démarrage Windows, mise à jour, relance à la main) — profil Sourcing tout de suite,

@@ -21,22 +21,26 @@ const run = (cmd, args, timeout = 15000) => new Promise((resolve) => {
 });
 
 // ── Mesures ──
+// Un compteur par usage : chacun mesure depuis SON dernier appel
+function cpuMeter() {
 let last = null, lastPct = 0;
-function cpuPercent() {
+return () => {
   const now = os.cpus().reduce((a, c) => { const t = c.times; a.idle += t.idle; a.all += t.user + t.nice + t.sys + t.idle + t.irq; return a; }, { idle: 0, all: 0 });
   if (last && now.all - last.all < 500) return lastPct; // trop court pour une vraie mesure
   if (last) lastPct = Math.max(0, Math.min(100, Math.round(100 * (1 - (now.idle - last.idle) / (now.all - last.all)))));
   last = now;
   return lastPct;
+};
 }
+const cpuPercent = cpuMeter();
 async function disk(dir) {
   try { const s = await fs.promises.statfs(dir); return { free: s.bavail * s.bsize, total: s.blocks * s.bsize }; } catch { return null; }
 }
 /** Attend que le processeur redescende sous `max` % (au plus `ms`) avant d'ouvrir le profil suivant. */
 async function waitCalm(max = 80, ms = 90000) {
   const end = Date.now() + ms;
-  cpuPercent();
-  do { await new Promise((r) => setTimeout(r, 2500)); } while (cpuPercent() > max && Date.now() < end);
+  const cpu = cpuMeter(); cpu();
+  do { await new Promise((r) => setTimeout(r, 2500)); } while (cpu() > max && Date.now() < end);
 }
 
 async function topProcesses() {
@@ -120,4 +124,4 @@ async function cleanCaches(dirs, stillClosed = () => true) {
 const P = os.constants.priority;
 function setPriority(pid, level) { try { if (pid) os.setPriority(pid, P[level]); return true; } catch { return false; } }
 
-module.exports = { cpuPercent, disk, waitCalm, topProcesses, groupProcesses, readSystem, applySystem, restoreSystem, cleanCaches, setPriority };
+module.exports = { cpuPercent, cpuMeter, disk, waitCalm, topProcesses, groupProcesses, readSystem, applySystem, restoreSystem, cleanCaches, setPriority };

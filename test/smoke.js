@@ -8,7 +8,7 @@ fs.writeFileSync(path.join(D, 'store.json'), JSON.stringify({ profiles: Array.fr
 let stall = false, polls = 0; const errs = [];
 const servers = [1, 2, 3, 4, 5].map((i) => http.createServer((q, r) => { if (stall && i === 1) return setTimeout(() => r.end('{}'), 1500); r.end('{}'); }).listen(10000 + i, '127.0.0.1'));
 const get = http.get; http.get = function (o, ...a) { if (o && o.path === '/json/version' && o.timeout === 600) polls++; return get.call(this, o, ...a); };
-app.on('web-contents-created', (_, wc) => wc.on('console-message', (_e, l, m) => { if (l >= 3 && !/ERR_|Failed to load resource/.test(m)) errs.push(m); }));
+app.on('web-contents-created', (_, wc) => wc.on('console-message', (e) => { if (e.level === 'error' && !/ERR_|Failed to load resource/.test(e.message)) errs.push(e.message); }));
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 app.whenReady().then(async () => {
   try {
@@ -32,6 +32,17 @@ app.whenReady().then(async () => {
     const same = `const m=document.querySelector('#main');const norm=(h)=>{const t=document.createElement('template');t.innerHTML=h;return t.innerHTML};`;
     for (const pg of ['profiles', 'settings', 'health', 'journal', 'optim']) assert(await js(`${same} goPage('${pg}'); await new Promise(r=>setTimeout(r,1500)); S.search='Test 1'; S.healthSearch='1'; S.logFilter='error'; render(); S.search=''; S.healthSearch=''; S.logFilter='all'; render(); const a=m.innerHTML; drawnPage=null; render(); return a===m.innerHTML`), 'rendu partiel différent : ' + pg);
     const t = await js(`goPage('profiles'); const full=()=>{drawnPage=null;render()}; const time=(f)=>{const t=performance.now();for(let i=0;i<60;i++){S.data.profiles[i%34].busy='x'+i;f();document.body.offsetHeight}return Math.round((performance.now()-t)/60*10)/10}; time(render); return {avant:time(full),apres:time(render)}`); console.log('ms par mise à jour de la page Profils :', t);
+    // groupes
+    await js("await gb.invoke('profile:setGroup',['t0','t1','t9'],'Matin <1>'); await gb.invoke('profile:setGroup',['t2'],'Soir')"); await wait(900);
+    assert.deepStrictEqual(await js("goPage('profiles'); const n=()=>document.querySelectorAll('[data-row]').length; const chips=[...document.querySelectorAll('[data-act=group-show]')]; chips[0].click(); const a=n(); const btn=!!document.querySelector('[data-act=group-open]'); return [chips.map(c=>c.textContent.trim()),a,btn]"), [['Matin <1> 2/3', 'Soir 1/1'], 3, true], 'groupes');
+    await js("ACTIONS['group-rename'](); document.querySelector('#gr-name').value='Lot 1'; document.querySelector('#gr-ok').click()"); await wait(900);
+    assert.deepStrictEqual(await js("return [S.group, S.data.profiles.filter(p=>p.group==='Lot 1').length, document.querySelectorAll('[data-row]').length]"), ['Lot 1', 3, 3], 'renommage');
+    if (process.env.SHOT) { await wait(400); fs.writeFileSync(process.env.SHOT.replace('.png', '-groupes.png'), (await win.webContents.capturePage()).toPNG()); }
+    await js("await gb.invoke('profile:setGroup',['t0','t1','t9'],'')"); await wait(900);
+    assert.deepStrictEqual(await js("return [S.group, document.querySelectorAll('[data-row]').length]"), ['', 34], 'groupe vidé');
+    // Discord : mauvais lien refusé, lien jamais donné à l'interface
+    assert.strictEqual((await js("return await gb.invoke('discord:save','https://evil.com/x')")).ok, false);
+    assert(await js("goPage('settings'); return !!document.querySelector('#set-discord') && !('discordHook' in S.data.settings)"), 'carte Discord');
     // puissance max puis annulation
     const sys0 = await js("return (await gb.invoke('optim:status',{system:true})).system");
     const mx = await js("return await gb.invoke('optim:max')"); console.log('max :', JSON.stringify(mx)); assert(mx.ok);

@@ -71,18 +71,26 @@ function parseCrx(buf) {
   return { zip, key };
 }
 
-function unzip(zipPath, dest) {
+function run(cmd, args, env) {
   return new Promise((resolve, reject) => {
-    fs.mkdirSync(dest, { recursive: true });
-    const child = process.platform === 'win32'
-      ? spawn('powershell', ['-NoProfile', '-NonInteractive', '-Command',
-        `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${dest.replace(/'/g, "''")}' -Force`], { windowsHide: true })
-      : spawn('unzip', ['-o', '-q', zipPath, '-d', dest]);
+    const child = spawn(cmd, args, { windowsHide: true, env: env || process.env });
     let err = '';
     child.stderr.on('data', (d) => { err += d; });
     child.on('error', reject);
     child.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(err.trim() || `décompression impossible (code ${code})`))));
   });
+}
+async function unzip(zipPath, dest) {
+  fs.mkdirSync(dest, { recursive: true });
+  if (process.platform !== 'win32') return run('unzip', ['-o', '-q', zipPath, '-d', dest]);
+  // tar.exe est intégré à Windows 10+ et bien plus rapide que PowerShell
+  const tar = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
+  if (fs.existsSync(tar)) { try { return await run(tar, ['-xf', zipPath, '-C', dest]); } catch {} }
+  // Secours : PowerShell, sans PSModulePath (sinon il peut charger le module de PowerShell 7, incompatible)
+  const env = { ...process.env };
+  for (const k of Object.keys(env)) if (/^psmodulepath$/i.test(k)) delete env[k];
+  return run('powershell', ['-NoProfile', '-NonInteractive', '-Command',
+    `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${dest.replace(/'/g, "''")}' -Force`], env);
 }
 
 function readManifest(dir) {
