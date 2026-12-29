@@ -5,6 +5,7 @@ const ud = fs.mkdtempSync(path.join(os.tmpdir(), 'gb-test-'));
 app.setPath('userData', ud); app.commandLine.appendSwitch('user-data-dir', ud);
 const D = path.join(ud, 'GBBrowser'); fs.mkdirSync(D, { recursive: true });
 fs.writeFileSync(path.join(D, 'store.json'), JSON.stringify({ profiles: Array.from({ length: 34 }, (_, i) => ({ id: 't' + i, num: i + 1, name: 'Test ' + i, dir: path.join(D, 'profiles', 't' + i), proxy: '', tags: [], status: 'none' })), extensions: [], settings: { autoUpdate: false, nightShein: false, nightlyRestart: false, morningCheck: { enabled: false } } }));
+const T = Date.now(); fs.writeFileSync(path.join(D, 'history.json'), JSON.stringify(Array.from({ length: 1430 }, (_, i) => i).filter((i) => i < 500 || i > 620).map((i) => [T - (1430 - i) * 60e3, Math.round(45 + 40 * Math.sin(i / 160)), Math.round(60 + 15 * Math.sin(i / 300)), i < 300 ? 3 : i < 900 ? 9 : 5])));
 let stall = false, polls = 0; const errs = [];
 const servers = [1, 2, 3, 4, 5].map((i) => http.createServer((q, r) => { if (stall && i === 1) return setTimeout(() => r.end('{}'), 1500); r.end('{}'); }).listen(10000 + i, '127.0.0.1'));
 const get = http.get; http.get = function (o, ...a) { if (o && o.path === '/json/version' && o.timeout === 600) polls++; return get.call(this, o, ...a); };
@@ -14,6 +15,7 @@ app.whenReady().then(async () => {
   try {
     // caches et cookies fictifs : t0 est ouvert, t9 est fermé
     for (const t of ['t0', 't9']) for (const f of ['Default/Cache/x', 'Default/Network/Cookies', 'Default/Local Storage/y']) { const q = path.join(D, 'profiles', t, f); fs.mkdirSync(path.dirname(q), { recursive: true }); fs.writeFileSync(q, 'abc'); }
+    fs.mkdirSync(D,{recursive:true});
     await wait(9000);
     const win = BrowserWindow.getAllWindows()[0], js = (x) => win.webContents.executeJavaScript(`(async()=>{${x}})()`);
     const open = () => js("return (await gb.invoke('gb:state')).profiles.filter(p=>p.open).length");
@@ -43,6 +45,21 @@ app.whenReady().then(async () => {
     // Discord : mauvais lien refusé, lien jamais donné à l'interface
     assert.strictEqual((await js("return await gb.invoke('discord:save','https://evil.com/x')")).ok, false);
     assert(await js("goPage('settings'); return !!document.querySelector('#set-discord') && !('discordHook' in S.data.settings)"), 'carte Discord');
+    // historique : 24 h, coupure visible, image pour Discord
+    const hist = await js("return await gb.invoke('optim:history')"); assert(hist.length > 250 && hist.length < 290, 'historique ' + hist.length);
+    const png = await js("const h=await gb.invoke('optim:history'); return await histPng(h)"); assert(png.startsWith('data:image/png') && png.length > 20000, 'image'); if (process.env.SHOT) fs.writeFileSync(process.env.SHOT.replace('.png', '-discord.png'), Buffer.from(png.split(',')[1], 'base64'));
+    assert(await js("goPage('optim'); await loadHist(); const c=document.querySelector('.hist svg'); const ok=c.querySelectorAll('path').length===12; const r=c.getBoundingClientRect(); c.dispatchEvent(new MouseEvent('mousemove',{bubbles:true,clientX:r.left+r.width*.9,clientY:r.top+60})); const tip=document.querySelector('.hist-tip'); ACTIONS['hist-table'](); const rows=document.querySelectorAll('.card table tr').length; ACTIONS['hist-table'](); return ok && /Processeur/.test(tip.textContent) && rows>20"), 'courbes');
+    // recherche rapide
+    assert.deepStrictEqual(await js("document.dispatchEvent(new KeyboardEvent('keydown',{key:'k',ctrlKey:true,bubbles:true})); const q=document.querySelector('#quick-q'); const f=(v)=>{q.value=v;q.dispatchEvent(new Event('input',{bubbles:true}));return document.querySelector('.qi b')?.textContent}; return [f('12'),f('p007'),f('sante'),f('optim'),f('zzzz')]"), ['Test 11', 'Test 6', 'Santé', 'Optimisation', undefined], 'recherche');
+    if (process.env.SHOT) { await js("const q=document.querySelector('#quick-q'); q.value='test 1'; q.dispatchEvent(new Event('input',{bubbles:true}))"); await wait(300); fs.writeFileSync(process.env.SHOT.replace('.png', '-recherche.png'), (await win.webContents.capturePage()).toPNG()); }
+    assert(await js("const q=document.querySelector('#quick-q'); q.value='parametres'; q.dispatchEvent(new Event('input',{bubbles:true})); q.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true})); return S.page==='settings' && !document.querySelector('.quick')"), 'Entrée');
+    // bot : token invalide refusé, rien de secret côté interface
+    assert.strictEqual((await js("return await gb.invoke('bot:save','abc')")).ok, false);
+    assert(await js("return !!document.querySelector('#set-bot') && !('botToken' in S.data.settings) && !('botCfg' in S.data.settings)"), 'carte bot');
+    // la croix cache la fenêtre, GB continue
+    win.close(); await wait(500); assert(!win.isDestroyed() && !win.isVisible(), 'la croix doit cacher');
+    assert((await js("return await histPng(await gb.invoke('optim:history'))")).length > 20000, 'image fenêtre cachée');
+    app.emit('second-instance'); await wait(500); assert(win.isVisible(), 'relancer GB doit réafficher');
     // puissance max puis annulation
     const sys0 = await js("return (await gb.invoke('optim:status',{system:true})).system");
     const mx = await js("return await gb.invoke('optim:max')"); console.log('max :', JSON.stringify(mx)); assert(mx.ok);
@@ -50,7 +67,7 @@ app.whenReady().then(async () => {
     assert(!fs.existsSync(path.join(D, 'profiles/t9/Default/Cache')), 'cache du profil fermé'); assert(fs.existsSync(path.join(D, 'profiles/t0/Default/Cache/x')), 'profil ouvert touché');
     for (const t9 of ['Default/Network/Cookies', 'Default/Local Storage/y']) assert(fs.existsSync(path.join(D, 'profiles/t9', t9)), 'données de connexion touchées');
     assert((await js("return await gb.invoke('optim:max')")).ok); // 2e clic : la sauvegarde d'origine doit rester
-    if (process.env.SHOT) { await js("goPage('optim'); await loadOptim(true); await loadTop()"); await wait(1500); fs.writeFileSync(process.env.SHOT, (await win.webContents.capturePage()).toPNG()); }
+    if (process.env.SHOT) { await js("goPage('optim'); await loadOptim(true); await loadHist(); await loadTop()"); await wait(1500); fs.writeFileSync(process.env.SHOT, (await win.webContents.capturePage()).toPNG()); }
     const top = await js("return await gb.invoke('optim:top')"); console.log('processus :', JSON.stringify(top.slice(0, 4))); if (process.platform === 'win32') assert(top.length > 3, 'processus Windows');
     assert((await js("return await gb.invoke('optim:undo')")).ok);
     assert.deepStrictEqual(await js("return (await gb.invoke('optim:status',{system:true})).system"), sys0, 'Windows non remis comme avant');

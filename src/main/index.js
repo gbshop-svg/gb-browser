@@ -1,5 +1,5 @@
 // GB Browser — gestionnaire de profils (chaque profil = un Brave isolé)
-const { app, BrowserWindow, ipcMain, dialog, shell, net, clipboard, nativeTheme, Notification, screen, safeStorage } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, net, clipboard, nativeTheme, Notification, screen, safeStorage, Tray, Menu, nativeImage } = require('electron');
 const os = require('os');
 const path = require('path');
 const fs = require('fs');
@@ -19,6 +19,8 @@ const dotbauto = require('./dotbauto');
 const winicon = require('./winicon');
 const optimize = require('./optimize');
 const { Discord, LoadWatch, validUrl: validHook, DEFAULT_CATS } = require('./discord');
+const { Bot } = require('./bot');
+const { History } = require('./history');
 
 app.disableHardwareAcceleration();
 
@@ -73,6 +75,7 @@ const DEFAULT_SETTINGS = {
   fpEnabled: true,
   notify: true,
   ecoRam: true,
+  closeToTray: true,        // la croix laisse GB tourner près de l'horloge
   uiPriority: false,        // GB Browser passe avant les navigateurs (page Optimisation)
   lightMode: false,         // mode léger : fenêtres cachées au ralenti (sauf DotB auto / warm / sourcing) et navigateurs en priorité basse
   allow3pCookies: true,
@@ -212,7 +215,7 @@ function send(ch, data) {
 
 function publicState({ withLogs = true } = {}) {
   const b = browsers.detect(store.settings.browserPath);
-  const { dotbToken, gbKey, discordHook, ...settings } = store.settings;
+  const { dotbToken, gbKey, discordHook, botToken, botCfg, ...settings } = store.settings;
   return {
     profiles: store.profiles.map((p) => {
       const px = proxy.parseProxy(p.proxy);
@@ -242,7 +245,7 @@ function publicState({ withLogs = true } = {}) {
     dotbInstalling,
     dotbActivity: store.dotbActivity || {},
     dotbOverview: store.dotbOverview || null,
-    settings: { ...settings, hasDotbToken: !!dotbToken, hasGbKey: !!gbKey, hasDiscord: !!discordHook, discordCats: { ...DEFAULT_CATS, ...(settings.discordCats || {}) }, gbLink: gbLinkState, systemDark: nativeTheme.shouldUseDarkColors },
+    settings: { ...settings, hasDotbToken: !!dotbToken, hasGbKey: !!gbKey, hasDiscord: !!discordHook, bot: botPublic(), discordCats: { ...DEFAULT_CATS, ...(settings.discordCats || {}) }, gbLink: gbLinkState, systemDark: nativeTheme.shouldUseDarkColors },
     browser: b,
     relays: [...running.values()].filter((r) => r.relay).length,
     ...(withLogs ? { logs } : {}), // les lignes du journal arrivent déjà une par une (gb:log)
@@ -3649,6 +3652,13 @@ function dotbFetch(method, endpoint, body = null) {
 
 // ── Fenêtre ───────────────────────────────────────────
 let forceQuit = false;
+let quitting = false; // vraie fermeture demandée (menu Quitter, Cmd+Q, arrêt du PC) : la croix, elle, cache la fenêtre
+app.on('before-quit', () => { quitting = true; });
+function showMain() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show(); mainWindow.focus();
+}
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1400,
@@ -3667,7 +3677,7 @@ function createWindow() {
   });
   mainWindow.setMenuBarVisibility(false);
   for (const ev of ['restore', 'show', 'focus']) mainWindow.on(ev, () => { if (bcMissed) { bcMissed = false; broadcast(); } });
-  mainWindow.on('session-end', () => { try { flushSave(); } catch {} }); // arrêt de Windows
+  mainWindow.on('session-end', () => { quitting = true; try { flushSave(); } catch {} }); // arrêt de Windows
   mainWindow.loadFile(path.join(__dirname, '../renderer/index.html'));
   mainWindow.webContents.on('render-process-gone', (_, d) => log(`Interface plantée : ${d.reason}`, 'error'));
   mainWindow.webContents.on('preload-error', (_, p, e) => log(`Erreur preload : ${e.message}`, 'error'));
@@ -3686,9 +3696,15 @@ function createWindow() {
 
   mainWindow.on('close', (e) => {
     if (forceQuit) return;
+    if (!quitting && tray && store.settings.closeToTray !== false) {
+      e.preventDefault(); mainWindow.hide();
+      if (!store.settings.trayTold) { store.settings.trayTold = true; save(); notify('GB Browser tourne en fond', 'Retrouve-le près de l’horloge. Pour l’arrêter : clic droit sur l’icône, puis Quitter.'); }
+      return;
+    }
     const relayed = [...running].filter(([id, r]) => r.relay && openSet.has(id));
     if (!relayed.length) return;
     e.preventDefault();
+    showMain();
     const choice = dialog.showMessageBoxSync(mainWindow, {
       type: 'warning',
       buttons: ['Annuler', 'Fermer GB et ces profils'],
@@ -3696,6 +3712,7 @@ function createWindow() {
       message: `${relayed.length} profil(s) ouvert(s) utilisent un proxy avec identifiant.`,
       detail: 'Ce proxy passe par GB Browser : si tu fermes GB, ces profils perdent leur connexion. Ils seront fermés proprement.',
     });
+    quitting = choice === 1; // « Annuler » : la croix recommence à cacher la fenêtre
     if (choice === 1) {
       forceQuit = true;
       Promise.all(relayed.map(([id]) => closeProfile(id))).finally(() => mainWindow.close());
@@ -3714,6 +3731,127 @@ function handle(ch, fn) {
 }
 
 const PROFILE_FIELDS = ['name', 'notes', 'tags', 'group', 'status', 'proxy', 'dotbAccountId', 'dotbAccountLabel', 'startUrl', 'keepAlive', 'dotbAuto', 'autoWarm', 'sourcing'];
+
+// Ouverture en série, partagée par l'interface, l'icône près de l'horloge et Discord.
+// Fermer un profil qui attend son tour l'enlève aussi de la file.
+const openQueue = new Set();
+async function openMany(ids, opts = {}) {
+  const todo = ids.filter((id) => !openQueue.has(id)), errors = [];
+  todo.forEach((id) => openQueue.add(id));
+  let first = true;
+  try {
+    for (const id of todo) {
+      if (!openQueue.has(id)) continue;
+      // 2.9.45 (Raphaël : « un petit délai au lancement des profils pour pas cramer le VPS ») : 20 s entre deux profils
+      if (!first) { busyNote('Prochain profil dans 20 s…'); await sleep(20000); if (!openQueue.has(id)) continue; }
+      first = false;
+      openQueue.delete(id);
+      const r = await openProfile(id, opts);
+      if (!r.ok) errors.push(r.error);
+    }
+  } finally { todo.forEach((id) => openQueue.delete(id)); }
+  return { ok: errors.length === 0, errors };
+}
+async function closeMany(ids) {
+  ids.forEach((id) => openQueue.delete(id));
+  await Promise.all(ids.map((id) => closeProfile(id)));
+  return true;
+}
+const groupList = () => [...new Set(store.profiles.map((p) => p.group).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'fr', { numeric: true }));
+const inGroup = (g) => store.profiles.filter((p) => p.group === g);
+const canOpen = (p) => !openSet.has(p.id) && !launching.has(p.id) && !openQueue.has(p.id) && !p.banned;
+const canClose = (p) => openSet.has(p.id) || launching.has(p.id) || openQueue.has(p.id);
+
+// ── Icône près de l'horloge ──
+let tray = null;
+function setupTray() {
+  try {
+    const img = nativeImage.createFromPath(assetPath(process.platform === 'win32' ? 'icon.ico' : 'icon.png'));
+    tray = new Tray(process.platform === 'win32' ? img : img.resize({ width: 18, height: 18 }));
+  } catch (e) { tray = null; log(`Icône près de l’horloge indisponible — ${e.message}`, 'warn'); return; }
+  tray.setToolTip('GB Browser');
+  const menu = () => tray.popUpContextMenu(trayMenu());
+  tray.on('right-click', menu);
+  tray.on('click', process.platform === 'darwin' ? menu : showMain);
+}
+function trayMenu() {
+  const open = store.profiles.filter(canClose);
+  const groups = groupList().map((g) => { const l = inGroup(g); return { label: `${g} (${l.filter((p) => openSet.has(p.id)).length}/${l.length})`, submenu: [
+    { label: 'Ouvrir', enabled: l.some(canOpen), click: () => openMany(l.filter(canOpen).map((p) => p.id)) },
+    { label: 'Fermer', enabled: l.some(canClose), click: () => closeMany(l.filter(canClose).map((p) => p.id)) }] }; });
+  return Menu.buildFromTemplate([
+    { label: 'Afficher GB Browser', click: showMain },
+    { label: `${openSet.size} profil(s) ouvert(s)`, enabled: false },
+    { type: 'separator' }, ...groups, ...(groups.length ? [{ type: 'separator' }] : []),
+    { label: 'Fermer tous les profils', enabled: open.length > 0, click: () => {
+      const n = dialog.showMessageBoxSync({ type: 'question', buttons: ['Annuler', 'Tout fermer'], defaultId: 0, cancelId: 0, title: 'GB Browser', message: `Fermer les ${open.length} profil(s) ouverts ?` });
+      if (n === 1) closeMany(open.map((p) => p.id)); } },
+    { label: 'Quitter', click: () => { quitting = true; if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close(); else app.quit(); } },
+  ]);
+}
+
+// ── Historique 24 h et bot Discord ──
+const history = new History(path.join(DATA_DIR, 'history.json'));
+process.on('exit', () => history.save());
+let lastLoad = { cpu: 0, ram: 0 };
+async function historyPng() {
+  if (!mainWindow || mainWindow.isDestroyed()) return null;
+  const url = await mainWindow.webContents.executeJavaScript(`histPng(${JSON.stringify(history.series())})`);
+  return url ? Buffer.from(url.split(',')[1], 'base64') : null;
+}
+const botActions = {
+  suggest(kind, q, sub) {
+    const n = (s) => String(s).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase(), can = sub === 'fermer' ? canClose : canOpen;
+    if (kind === 'groupe') return groupList().filter((g) => n(g).includes(n(q))).map((g) => ({ name: `${g} (${inGroup(g).filter((p) => openSet.has(p.id)).length}/${inGroup(g).length} ouverts)`.slice(0, 100), value: g }));
+    return store.profiles.filter((p) => can(p) && n(`${pcode(p)} ${p.num} ${p.name}`).includes(n(q))).map((p) => ({ name: `${pcode(p)} ${p.name}`.slice(0, 100), value: p.id }));
+  },
+  pick({ groupe, profil }) {
+    if (groupe) return { list: inGroup(groupe), label: `le groupe ${groupe}` };
+    const p = findProfile(profil) || store.profiles.find((x) => pcode(x).toLowerCase() === profil.toLowerCase() || String(x.num) === profil);
+    return { list: p ? [p] : [], label: p ? `${pcode(p)} ${p.name}` : '' };
+  },
+  ouvrir(o) {
+    const { list, label } = this.pick(o);
+    if (!list.length) return 'Introuvable. Choisis dans la liste proposée.';
+    const ids = list.filter(canOpen).map((p) => p.id);
+    if (!ids.length) return list.every((p) => p.banned) ? 'Profil banni : je ne l’ouvre pas.' : `Déjà ouvert : ${label}.`;
+    openMany(ids).then((r) => { if (r.errors.length) notify('Ouverture incomplète', [...new Set(r.errors)].join('\n')); }).catch(() => {});
+    return ids.length > 1 ? `J’ouvre ${label} : ${ids.length} profils, un toutes les 20 s.` : `J’ouvre ${label}.`;
+  },
+  fermer(o) {
+    const { list, label } = this.pick(o);
+    if (!list.length) return 'Introuvable. Choisis dans la liste proposée.';
+    const ids = list.filter(canClose).map((p) => p.id);
+    if (!ids.length) return `Déjà fermé : ${label}.`;
+    closeMany(ids).catch(() => {});
+    return `Je ferme ${label} (${ids.length} profil${ids.length > 1 ? 's' : ''}).`;
+  },
+  embed() {
+    const go = (b) => (b / 1073741824).toFixed(1).replace('.', ',');
+    const hot = lastLoad.cpu >= 90 || lastLoad.ram >= 92, groups = groupList();
+    const fields = [
+      { name: 'Processeur', value: `${lastLoad.cpu} %`, inline: true },
+      { name: 'RAM', value: `${lastLoad.ram} % (${go(os.freemem())} Go libres)`, inline: true },
+      { name: 'Profils ouverts', value: `${openSet.size} sur ${store.profiles.length}${openQueue.size ? `, ${openQueue.size} en attente` : ''}`, inline: true }];
+    if (groups.length) fields.push({ name: 'Groupes', value: groups.map((g) => `${g} : ${inGroup(g).filter((p) => openSet.has(p.id)).length}/${inGroup(g).length}`).join('\n').slice(0, 1000) });
+    return { title: hot ? '⚠️ VPS saturé' : 'GB Browser', color: hot ? 0xf97316 : 0x22c55e, fields, footer: { text: os.hostname() }, timestamp: new Date().toISOString() };
+  },
+  chart: () => historyPng(),
+};
+const bot = new Bot({
+  cfg: () => (store.settings.botCfg = store.settings.botCfg || {}), saveCfg: () => save(), act: botActions,
+  log: (m, l) => log(m, l), onChange: () => broadcast(),
+});
+function botPublic() {
+  const c = store.settings.botCfg || {};
+  return { has: !!store.settings.botToken, ...bot.status, guildId: c.guildId || null, owners: (c.owners || []).map((o) => ({ id: o.id, name: o.name })), live: !!c.live,
+    code: bot.code && bot.code.until > Date.now() ? bot.code.v : null };
+}
+function botStart() {
+  if (!store.settings.botToken) return;
+  let t = ''; try { t = safeStorage.decryptString(Buffer.from(store.settings.botToken, 'base64')); } catch {}
+  if (t) bot.start(t); else bot.set('error', { error: 'Token illisible sur ce PC : colle-le à nouveau.' });
+}
 
 function setupIPC() {
   handle('gb:state', () => publicState());
@@ -3839,14 +3977,7 @@ function setupIPC() {
   handle('handoff:cancelTransfer', (handoffId) => handoff.cancelTransfer(handoffId));
 
   handle('profile:open', async (ids, opts = {}) => {
-    const errors = [];
-    for (const id of ids) {
-      const r = await openProfile(id, opts);
-      if (!r.ok) errors.push(r.error);
-      // 2.9.45 (Raphaël : « un petit délai au lancement des profils pour pas cramer le VPS ») : 20 s entre deux profils
-      if (ids.length > 1 && id !== ids[ids.length - 1]) { busyNote(`Prochain profil dans 20 s…`); await sleep(20000); }
-    }
-    return { ok: errors.length === 0, errors };
+    return openMany(ids, opts);
   });
   handle('profile:openReady', async () => {
     const ids = store.profiles.filter((p) => p.status === 'ready' && !openSet.has(p.id)).map((p) => p.id);
@@ -3859,7 +3990,7 @@ function setupIPC() {
     if (ids.length) log(`Lancer READY : ${ids.length} profil(s)`, 'info');
     return { ok: errors.length === 0, count: ids.length, errors };
   });
-  handle('profile:close', async (ids) => { await Promise.all(ids.map((id) => closeProfile(id))); return true; });
+  handle('profile:close', (ids) => closeMany(ids));
 
   // ── 2.9.90 : ban à vie + recours (actions UI) ──
   // profile:markBanned → marquage manuel (bouton « Compte banni » dans l'UI) ; source = 'manual'
@@ -4319,7 +4450,7 @@ function setupIPC() {
 
   // Paramètres
   handle('settings:save', (data = {}) => {
-    const allowed = ['browserPath', 'browserEngine', 'profilesDir', 'startUrl', 'gbUrl', 'theme', 'dotbToken', 'proxyTimeout', 'warmIntensity', 'warmPaused', 'closeWelcome', 'scalencyDir', 'startUrls', 'fpEnabled', 'notify', 'ecoRam', 'lightMode', 'uiPriority', 'autoWarm', 'allow3pCookies', 'autoPrudence', 'memorySaver', 'autoUpdate', 'morningCheck', 'pubAlert', 'gbKey', 'vintedIcon', 'shieldsOffVinted', 'autoStart', 'nightlyRestart', 'shieldsOffAll', 'nightShein', 'autoRaise', 'dotbRange', 'nightWarm', 'sourcingEdge', 'recoursUrl', 'recoursTemplate'];
+    const allowed = ['browserPath', 'browserEngine', 'profilesDir', 'startUrl', 'gbUrl', 'theme', 'dotbToken', 'proxyTimeout', 'warmIntensity', 'warmPaused', 'closeWelcome', 'scalencyDir', 'startUrls', 'fpEnabled', 'notify', 'ecoRam', 'lightMode', 'uiPriority', 'closeToTray', 'autoWarm', 'allow3pCookies', 'autoPrudence', 'memorySaver', 'autoUpdate', 'morningCheck', 'pubAlert', 'gbKey', 'vintedIcon', 'shieldsOffVinted', 'autoStart', 'nightlyRestart', 'shieldsOffAll', 'nightShein', 'autoRaise', 'dotbRange', 'nightWarm', 'sourcingEdge', 'recoursUrl', 'recoursTemplate'];
     for (const k of allowed) if (k in data) store.settings[k] = data[k];
     if ('profilesDir' in data) {
       store.settings.profilesDir = data.profilesDir || DEFAULT_PROFILES_DIR;
@@ -4333,6 +4464,28 @@ function setupIPC() {
     return true;
   });
   handle('gb:push', () => gbPush(true));
+
+  // Historique 24 h
+  handle('optim:history', () => history.series());
+
+  // Bot Discord
+  handle('bot:save', async (raw) => {
+    const t = String(raw || '').trim().replace(/^Bot\s+/i, '');
+    if (!/^[\w-]{20,}\.[\w-]{4,}\.[\w-]{20,}$/.test(t)) return { ok: false, error: 'Ce n’est pas un token de bot Discord' };
+    if (!safeStorage.isEncryptionAvailable()) return { ok: false, error: 'Le chiffrement du système est indisponible : token non enregistré' };
+    store.settings.botToken = safeStorage.encryptString(t).toString('base64');
+    store.settings.botCfg = {}; bot.code = null;
+    save(); botStart(); broadcast();
+    return { ok: true };
+  });
+  handle('bot:remove', () => { bot.stop(); bot.code = null; delete store.settings.botToken; delete store.settings.botCfg; save(); broadcast(); return true; });
+  handle('bot:guild', (id) => {
+    if (!(bot.status.guilds || []).some((g) => g.id === id)) return false;
+    store.settings.botCfg = { guildId: id }; bot.code = null; save(); botStart(); return true;
+  });
+  handle('bot:code', () => { const v = bot.newCode(); broadcast(); return v; });
+  handle('bot:unlink', (id) => { const c = store.settings.botCfg || {}; c.owners = (c.owners || []).filter((o) => o.id !== id); save(); broadcast(); return true; });
+  handle('bot:retry', () => { botStart(); return true; });
 
   // Alertes Discord
   handle('discord:save', async (raw) => {
@@ -4446,6 +4599,7 @@ app.whenReady().then(() => {
   log(`GB Browser ${app.getVersion()} démarré (Electron ${process.versions.electron})`);
   setupIPC();
   createWindow();
+  setupTray();
   if (store.settings.uiPriority) mainWindow.webContents.once('did-finish-load', applyPriorities);
   const b = browsers.detect(store.settings.browserPath);
   if (b) log(`Navigateur : ${b.name} (${b.path})`);
@@ -4478,7 +4632,9 @@ app.whenReady().then(() => {
   setTimeout(() => refreshRealIp().then(checkConflicts).catch(() => {}), 8000);
   // VPS saturé pendant 5 min → alerte
   { const cpu = optimize.cpuMeter(), watch = new LoadWatch(notify); cpu();
-    setInterval(() => watch.sample(cpu(), Math.round(100 * (1 - os.freemem() / os.totalmem()))), 60e3); }
+    const ramPct = () => Math.round(100 * (1 - os.freemem() / os.totalmem()));
+    setTimeout(() => { lastLoad = { cpu: optimize.cpuPercent(), ram: ramPct() }; botStart(); }, 5000);
+    setInterval(() => { lastLoad = { cpu: cpu(), ram: ramPct() }; watch.sample(lastLoad.cpu, lastLoad.ram); history.add(lastLoad.cpu, lastLoad.ram, openSet.size); }, 60e3); }
   setupUpdater();
   applyAutoStart();
   // 2.9.23 (25/11, Raphaël) : à CHAQUE lancement (démarrage Windows, mise à jour, relance à la main) — profil Sourcing tout de suite,
@@ -4489,8 +4645,9 @@ app.whenReady().then(() => {
 });
 
 app.on('second-instance', () => {
-  if (mainWindow) { if (mainWindow.isMinimized()) mainWindow.restore(); mainWindow.focus(); }
+  showMain();
 });
+app.on('activate', showMain); // Mac : clic sur l'icône du Dock
 
 app.on('window-all-closed', () => {
   for (const [, r] of running) if (r.relay) r.relay.stop();

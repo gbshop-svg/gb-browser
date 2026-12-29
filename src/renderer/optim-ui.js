@@ -15,7 +15,9 @@ async function loadTop() {
   S.optim.topBusy = false;
   if (S.page === 'optim') render();
 }
-window.openOptim = () => { loadOptim(true); if (!S.optim.top) loadTop(); };
+async function loadHist() { const h = await gb.invoke('optim:history').catch(() => null); if (Array.isArray(h)) { S.optim.hist = h; if (S.page === 'optim') render(); } }
+setInterval(() => { if (S.page === 'optim' && !document.hidden) loadHist(); }, 60000);
+window.openOptim = () => { loadOptim(true); loadHist(); if (!S.optim.top) loadTop(); };
 setInterval(() => { if (S.page === 'optim' && !document.hidden && !S.optim.busy) loadOptim(); }, 3000);
 
 function optStat(label, value, pct) {
@@ -60,6 +62,7 @@ window.pageOptim = function pageOptim() {
       ${optStat('Profils ouverts', st.open, null)}
     </div>
     ${advice.length ? `<div class="card opt-advice">${advice.map((a) => `<div>${a}</div>`).join('')}</div>` : ''}
+    ${histCard(o.hist)}
     <div class="grid2">
       <div class="card">
         <div class="card-head"><div><h3>Réglages</h3></div></div>
