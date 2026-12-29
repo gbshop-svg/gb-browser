@@ -2656,9 +2656,10 @@ async function gbPush(manual = false) {
     // 2.9.94 : on trace explicitement ce qu'on reçoit (ou ce qui manque) pour qu'un déploiement
     // SaaS pas à jour soit visible dans le Journal GB Browser, pas silencieux.
     const hasBannedField = Object.prototype.hasOwnProperty.call(j, 'bannedIds');
-    if (!hasBannedField && manual) log(`Groupe Barbaray : réponse sans champ bannedIds — le site n'est pas à jour (redéploie)`, 'warn');
+    if (!hasBannedField && !Array.isArray(j.bannis) && manual) log(`Groupe Barbaray : réponse sans champ bannedIds — le site n'est pas à jour (redéploie)`, 'warn');
     if (Array.isArray(j.bannedIds) && j.bannedIds.length) log(`Groupe Barbaray : ${j.bannedIds.length} compte(s) banni(s) à vie signalé(s) par le site`, 'info');
     syncBannedFromSaas(j.bannedIds || [], j.unbannedIds || [], j.recoursToSend || []);
+    if (Array.isArray(j.bannis)) applyBannis(j.bannis, Array.isArray(j.leves) ? j.leves : []);
   } catch (e) {
     const changed = gbLinkState.ok !== false;
     gbLinkState = { ok: false, at: new Date().toISOString(), error: e.message };
@@ -2674,6 +2675,33 @@ async function gbPush(manual = false) {
 // et on les sort de keepOpen pour qu'ils ne redémarrent pas au prochain lancement.
 // ── 2.9.91 : + déclenchement de recours depuis le SaaS. Le SaaS pousse recoursToSend avec l'URL
 // exacte de la conversation Vinted et le texte à coller. GB Browser ouvre direct la bonne conv.
+// 2.10.1 (Raphaël : « tu les désactives directement ») : le site désigne chaque profil par SON identifiant (deux profils peuvent partager un compte DotB).
+// Profil fermé, jamais rouvert, sans DotB. S'il est réactivé à la main, le même ban n'est pas réappliqué ; un nouveau, si.
+function applyBannis(bannis, leves) {
+  const faits = [];
+  for (const b of bannis) {
+    const p = b && findProfile(b.id);
+    if (!p || p.banned || p.sourcing || (p.banIgnore && p.banIgnore >= String(b.le || ''))) continue;
+    Object.assign(p, { banned: true, banDate: b.le || new Date().toISOString(), banSource: 'saas', banReason: b.raison ? String(b.raison).slice(0, 160) : null, recoursStatus: p.recoursStatus || 'pending' });
+    store.keepOpen = (store.keepOpen || []).filter((x) => x !== p.id);
+    store.nightClosed = (store.nightClosed || []).filter((x) => x !== p.id);
+    openQueue.delete(p.id);
+    if (openSet.has(p.id)) closeProfile(p.id, { quiet: true }).catch(() => {});
+    if (launching.has(p.id)) setTimeout(() => { if (p.banned) closeProfile(p.id, { quiet: true }).catch(() => {}); }, 30000); // en plein lancement : fermé dès qu'il est là
+    log(`${pcode(p)} ${p.name} : banni à vie d’après le site, profil désactivé`, 'warn');
+    faits.push(`${pcode(p)} ${p.name}`);
+  }
+  let leve = 0;
+  for (const id of leves) {
+    const p = findProfile(id);
+    if (!p || !p.banned || p.banSource !== 'saas') continue;
+    Object.assign(p, { banned: false, banDate: null, banReason: null, banSource: null, recoursStatus: null }); leve++;
+    log(`${pcode(p)} ${p.name} : débloqué par Vinted d’après le site, profil réactivé`, 'success');
+    notify('Compte réhabilité', `${pcode(p)} ${p.name} : tu peux le rouvrir`);
+  }
+  if (faits.length) notify('Compte banni à vie', `${faits.join(', ')} : ${faits.length > 1 ? 'profils désactivés' : 'profil désactivé'}`);
+  if (faits.length || leve) { save(); broadcast(); }
+}
 function syncBannedFromSaas(bannedIds, unbannedIds, recoursToSend) {
   if (!Array.isArray(bannedIds) && !Array.isArray(unbannedIds) && !Array.isArray(recoursToSend)) return;
   const bannedSet = new Set((bannedIds || []).map(String));
@@ -4272,6 +4300,7 @@ function setupIPC() {
     const p = findProfile(id); if (!p) return { ok: false, error: 'Profil introuvable' };
     if (!p.banned) return { ok: true, already: true };
     p.banned = false;
+    p.banIgnore = new Date().toISOString();
     p.banDate = null;
     p.banReason = null;
     p.banSource = null;
