@@ -4,3 +4,12 @@ dist/
 
 *.bak-avant-*
 Publier GB.command
+
+# jamais dans le dépôt : installateurs (ils sont dans les Releases) et copies de travail
+*.dmg
+*.exe
+*.bak
+*.bak-*
+_archives-bak/
+_maj/
+.DS_Store

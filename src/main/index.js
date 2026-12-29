@@ -1,5 +1,5 @@
 // GB Browser — gestionnaire de profils (chaque profil = un Brave isolé)
-const { app, BrowserWindow, ipcMain, dialog, shell, net, clipboard, nativeTheme, Notification, screen, safeStorage } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, net, clipboard, nativeTheme, Notification, screen, safeStorage, Tray, Menu, nativeImage } = require('electron');
 const os = require('os');
 const path = require('path');
 const fs = require('fs');
@@ -18,7 +18,8 @@ const { Guardian } = require('./guardian');
 const dotbauto = require('./dotbauto');
 const winicon = require('./winicon');
 const optimize = require('./optimize');
-const { Discord, LoadWatch, validUrl: validHook, DEFAULT_CATS } = require('./discord');
+const { Discord, LoadWatch, validUrl: validHook, DEFAULT_CATS, catOf } = require('./discord');
+const { History } = require('./history');
 
 app.disableHardwareAcceleration();
 
@@ -73,6 +74,7 @@ const DEFAULT_SETTINGS = {
   fpEnabled: true,
   notify: true,
   ecoRam: true,
+  closeToTray: true,        // la croix laisse GB tourner près de l'horloge
   uiPriority: false,        // GB Browser passe avant les navigateurs (page Optimisation)
   lightMode: false,         // mode léger : fenêtres cachées au ralenti (sauf DotB auto / warm / sourcing) et navigateurs en priorité basse
   allow3pCookies: true,
@@ -338,7 +340,7 @@ async function poll() {
         onProfileGone(p.id).catch(() => {});
       }
     }));
-    if (changed) broadcast();
+    if (changed) { broadcast(); gbPushSoon(); }
   } finally { polling = false; }
 }
 
@@ -564,7 +566,7 @@ function discordUrl() {
 const discord = new Discord({ getUrl: discordUrl, getCats: () => store.settings.discordCats, machine: os.hostname(), log: (m, l) => log(m, l) });
 
 function notify(title, body) {
-  try { discord.alert(title, body); } catch {}
+  try { alertOut(title, body); } catch {}
   if (store.settings.notify === false) return;
   try {
     if (!Notification.isSupported()) return;
@@ -1936,6 +1938,7 @@ async function gbCommandsTick() {
         await fetch(`${base}/api/gb/commands`, { method: 'POST', headers, body: JSON.stringify({ id: c.id, ok: true, result: JSON.stringify(out) }) }).catch(() => {});
         continue;
       }
+      if (c.action === 'ouvrir' || c.action === 'fermer') { runOrder(c).catch((e) => log(`Ordre du site : ${e.message}`, 'warn')); continue; }
       const ps = resolveProfiles(c.profils);
       const done = [];
       log(`Ordre du site : ${c.action} ${ps.map(pcode).join(', ') || '(aucun profil reconnu)'}`, 'info');
@@ -2512,7 +2515,7 @@ function gbAccountsPayload() {
     const bridge = p.dotbAccountId ? bridgeState.get(p.dotbAccountId) ?? bridgeState.get(String(p.dotbAccountId)) : undefined;
     return {
       id: p.id, name: `${pcode(p)} ${p.name}`.trim(), num: p.num,
-      running: openSet.has(p.id),
+      running: openSet.has(p.id), groupe: p.group || null, banni: !!p.banned,
       vinted: p.vinted ? (p.vinted.logged === true ? 'oui' : p.vinted.logged === false ? 'non' : '?') : '?',
       vintedLogin: (p.vinted && p.vinted.login) || null,
       dotb: bridge === undefined ? null : !!bridge, dotbAuto: !!p.dotbAuto,
@@ -2533,6 +2536,7 @@ function gbAccountsPayload() {
 async function gbPush(manual = false) {
   const key = store.settings.gbKey, base = (store.settings.gbUrl || '').replace(/\/+$/, '');
   if (!key || !base) return { ok: false, error: 'Clé ou adresse manquante' };
+  lastPush = Date.now();
   try {
     const mem = os.totalmem(), free = os.freemem();
     const res = await fetch(`${base}/api/gb/accounts`, {
@@ -2543,6 +2547,7 @@ async function gbPush(manual = false) {
         machine: os.hostname().slice(0, 40),
         ram: { used: Math.round((mem - free) / 1048576), total: Math.round(mem / 1048576) },
         accounts: gbAccountsPayload(),
+        etat: siteEtat(),
         // 2.9.91 : confirme au SaaS les recours que GB Browser a traités (dedup côté site)
         recoursTriggered: recoursTriggeredPayload(),
       }),
@@ -3649,6 +3654,13 @@ function dotbFetch(method, endpoint, body = null) {
 
 // ── Fenêtre ───────────────────────────────────────────
 let forceQuit = false;
+let quitting = false; // vraie fermeture demandée (menu Quitter, Cmd+Q, arrêt du PC) : la croix, elle, cache la fenêtre
+app.on('before-quit', () => { quitting = true; });
+function showMain() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show(); mainWindow.focus();
+}
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1400,
@@ -3667,7 +3679,7 @@ function createWindow() {
   });
   mainWindow.setMenuBarVisibility(false);
   for (const ev of ['restore', 'show', 'focus']) mainWindow.on(ev, () => { if (bcMissed) { bcMissed = false; broadcast(); } });
-  mainWindow.on('session-end', () => { try { flushSave(); } catch {} }); // arrêt de Windows
+  mainWindow.on('session-end', () => { quitting = true; try { flushSave(); } catch {} }); // arrêt de Windows
   mainWindow.loadFile(path.join(__dirname, '../renderer/index.html'));
   mainWindow.webContents.on('render-process-gone', (_, d) => log(`Interface plantée : ${d.reason}`, 'error'));
   mainWindow.webContents.on('preload-error', (_, p, e) => log(`Erreur preload : ${e.message}`, 'error'));
@@ -3686,9 +3698,15 @@ function createWindow() {
 
   mainWindow.on('close', (e) => {
     if (forceQuit) return;
+    if (!quitting && tray && store.settings.closeToTray !== false) {
+      e.preventDefault(); mainWindow.hide();
+      if (!store.settings.trayTold) { store.settings.trayTold = true; save(); notify('GB Browser tourne en fond', 'Retrouve-le près de l’horloge. Pour l’arrêter : clic droit sur l’icône, puis Quitter.'); }
+      return;
+    }
     const relayed = [...running].filter(([id, r]) => r.relay && openSet.has(id));
     if (!relayed.length) return;
     e.preventDefault();
+    showMain();
     const choice = dialog.showMessageBoxSync(mainWindow, {
       type: 'warning',
       buttons: ['Annuler', 'Fermer GB et ces profils'],
@@ -3696,6 +3714,7 @@ function createWindow() {
       message: `${relayed.length} profil(s) ouvert(s) utilisent un proxy avec identifiant.`,
       detail: 'Ce proxy passe par GB Browser : si tu fermes GB, ces profils perdent leur connexion. Ils seront fermés proprement.',
     });
+    quitting = choice === 1; // « Annuler » : la croix recommence à cacher la fenêtre
     if (choice === 1) {
       forceQuit = true;
       Promise.all(relayed.map(([id]) => closeProfile(id))).finally(() => mainWindow.close());
@@ -3714,6 +3733,131 @@ function handle(ch, fn) {
 }
 
 const PROFILE_FIELDS = ['name', 'notes', 'tags', 'group', 'status', 'proxy', 'dotbAccountId', 'dotbAccountLabel', 'startUrl', 'keepAlive', 'dotbAuto', 'autoWarm', 'sourcing'];
+
+// Ouverture en série, partagée par l'interface, l'icône près de l'horloge et Discord.
+// Fermer un profil qui attend son tour l'enlève aussi de la file.
+const openQueue = new Set();
+async function openMany(ids, opts = {}) {
+  const todo = ids.filter((id) => !openQueue.has(id)), errors = [];
+  todo.forEach((id) => openQueue.add(id));
+  let first = true;
+  try {
+    for (const id of todo) {
+      if (!openQueue.has(id)) continue;
+      // 2.9.45 (Raphaël : « un petit délai au lancement des profils pour pas cramer le VPS ») : 20 s entre deux profils
+      if (!first) { busyNote('Prochain profil dans 20 s…'); await sleep(20000); if (!openQueue.has(id)) continue; }
+      first = false;
+      openQueue.delete(id);
+      const r = await openProfile(id, opts);
+      if (!r.ok) errors.push(r.error);
+    }
+  } finally { todo.forEach((id) => openQueue.delete(id)); }
+  return { ok: errors.length === 0, errors };
+}
+async function closeMany(ids) {
+  ids.forEach((id) => openQueue.delete(id));
+  await Promise.all(ids.map((id) => closeProfile(id)));
+  return true;
+}
+const groupList = () => [...new Set(store.profiles.map((p) => p.group).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'fr', { numeric: true }));
+const inGroup = (g) => store.profiles.filter((p) => p.group === g);
+const canOpen = (p) => !openSet.has(p.id) && !launching.has(p.id) && !openQueue.has(p.id) && !p.banned;
+const canClose = (p) => openSet.has(p.id) || launching.has(p.id) || openQueue.has(p.id);
+
+// ── Icône près de l'horloge ──
+let tray = null;
+function setupTray() {
+  try {
+    const img = nativeImage.createFromPath(assetPath(process.platform === 'win32' ? 'icon.ico' : 'icon.png'));
+    tray = new Tray(process.platform === 'win32' ? img : img.resize({ width: 18, height: 18 }));
+  } catch (e) { tray = null; log(`Icône près de l’horloge indisponible — ${e.message}`, 'warn'); return; }
+  tray.setToolTip('GB Browser');
+  const menu = () => tray.popUpContextMenu(trayMenu());
+  tray.on('right-click', menu);
+  tray.on('click', process.platform === 'darwin' ? menu : showMain);
+}
+function trayMenu() {
+  const open = store.profiles.filter(canClose);
+  const groups = groupList().map((g) => { const l = inGroup(g); return { label: `${g} (${l.filter((p) => openSet.has(p.id)).length}/${l.length})`, submenu: [
+    { label: 'Ouvrir', enabled: l.some(canOpen), click: () => openMany(l.filter(canOpen).map((p) => p.id)) },
+    { label: 'Fermer', enabled: l.some(canClose), click: () => closeMany(l.filter(canClose).map((p) => p.id)) }] }; });
+  return Menu.buildFromTemplate([
+    { label: 'Afficher GB Browser', click: showMain },
+    { label: `${openSet.size} profil(s) ouvert(s)`, enabled: false },
+    { type: 'separator' }, ...groups, ...(groups.length ? [{ type: 'separator' }] : []),
+    { label: 'Fermer tous les profils', enabled: open.length > 0, click: () => {
+      const n = dialog.showMessageBoxSync({ type: 'question', buttons: ['Annuler', 'Tout fermer'], defaultId: 0, cancelId: 0, title: 'GB Browser', message: `Fermer les ${open.length} profil(s) ouverts ?` });
+      if (n === 1) closeMany(open.map((p) => p.id)); } },
+    { label: 'Quitter', click: () => { quitting = true; if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close(); else app.quit(); } },
+  ]);
+}
+
+// ── Historique 24 h et bot Discord ──
+const history = new History(path.join(DATA_DIR, 'history.json'));
+process.on('exit', () => history.save());
+let lastLoad = { cpu: 0, ram: 0 };
+
+// ── Lien avec le bot GB (site GB SHOP) : le site affiche l'état du VPS et dépose les ordres, GB Browser les relève ──
+const SITE_ALERTS = ['crash', 'proxy', 'machine']; // le reste (ventes, comptes déconnectés, DotB) : le site prévient déjà lui-même
+const siteBase = () => (store.settings.gbUrl || '').replace(/\/+$/, '');
+/** Envoie une alerte par le bot GB. false = pas parti (site pas à jour, injoignable…). */
+async function siteAlert(type, titre, texte) {
+  try {
+    const r = await fetch(`${siteBase()}/api/gb/alert`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${store.settings.gbKey}` },
+      body: JSON.stringify({ type, titre, texte: String(texte || ''), machine: os.hostname().slice(0, 40) }), signal: AbortSignal.timeout(15000) });
+    return r.ok || r.status === 429;
+  } catch { return false; }
+}
+const alertSeen = new Map();
+function alertOut(title, body) {
+  const cat = catOf(title), on = { ...DEFAULT_CATS, ...(store.settings.discordCats || {}) }[cat];
+  if (!on) return;
+  if (!store.settings.gbKey || !siteBase() || !SITE_ALERTS.includes(cat)) { discord.alert(title, body); return; }
+  const k = `${title}|${body}`, now = Date.now();
+  for (const [x, t] of alertSeen) if (now - t > 600e3) alertSeen.delete(x);
+  if (alertSeen.has(k)) return;
+  alertSeen.set(k, now);
+  siteAlert(cat, title, body).then((ok) => { if (!ok) discord.alert(title, body); });
+}
+/** État du VPS pour le site : processeur, groupes, courbes 24 h. */
+function siteEtat() {
+  return { cpu: lastLoad.cpu, coeurs: os.cpus().length, ouverts: openSet.size, total: store.profiles.filter((p) => !p.archived).length, attente: openQueue.size,
+    groupes: groupList().map((nom) => { const l = inGroup(nom); return { nom, ouverts: l.filter((p) => openSet.has(p.id)).length, total: l.length }; }),
+    histo: history.series().map((h) => [Math.round(h.t / 60e3), h.cpu, h.ram, h.open]) };
+}
+// Un profil vient de s'ouvrir ou de se fermer : le site est prévenu vite, mais au plus toutes les 20 s
+let pushSoon = null, lastPush = 0;
+function gbPushSoon() {
+  if (pushSoon || !store.settings.gbKey) return;
+  pushSoon = setTimeout(() => { pushSoon = null; gbPush().catch(() => {}); }, Math.max(2000, lastPush + 20000 - Date.now()));
+}
+/** Ordre « ouvrir » / « fermer » du site : ne bloque pas les ordres suivants (on peut fermer pendant une longue ouverture). */
+async function runOrder(c) {
+  const ps = resolveProfiles(c.profils), ids = ps.map((p) => p.id), done = [];
+  let ok = true;
+  if (!ps.length) { ok = false; done.push('aucun profil reconnu'); }
+  else if (c.action === 'fermer') {
+    const l = ps.filter(canClose);
+    await closeMany(l.map((p) => p.id));
+    for (const p of ps) done.push(`${pcode(p)} ${l.includes(p) ? 'fermé' : 'déjà fermé'}`);
+  } else {
+    const l = ps.filter(canOpen);
+    for (const p of l) openQueue.add(p.id); // toute la file est visible tout de suite sur le site
+    gbPushSoon();
+    let first = true;
+    for (const p of ps) {
+      if (!l.includes(p)) { done.push(`${pcode(p)} ${p.banned ? 'banni : pas ouvert' : 'déjà ouvert'}`); continue; }
+      if (!first && openQueue.has(p.id)) await sleep(20000);
+      if (!openQueue.delete(p.id)) { done.push(`${pcode(p)} annulé`); continue; } // fermé entre-temps
+      first = false;
+      const r = await openProfile(p.id, p.sourcing ? { url: 'https://fr.shein.com/' } : {}).catch((e) => ({ ok: false, error: e.message }));
+      if (!r.ok) { ok = false; done.push(`${pcode(p)} : ${r.error}`); } else done.push(`${pcode(p)} ouvert`);
+    }
+  }
+  log(`Ordre du site : ${c.action} → ${done.join(', ')}`, ok ? 'success' : 'warn');
+  await fetch(`${siteBase()}/api/gb/commands`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${store.settings.gbKey}` }, body: JSON.stringify({ id: c.id, ok, result: done.join(', ').slice(0, 500) }), signal: AbortSignal.timeout(15000) }).catch(() => {});
+  gbPushSoon();
+}
 
 function setupIPC() {
   handle('gb:state', () => publicState());
@@ -3762,7 +3906,7 @@ function setupIPC() {
   handle('profile:setGroup', (ids, name) => {
     const g = String(name || '').trim().slice(0, 40);
     for (const id of ids || []) { const p = findProfile(id); if (p) p.group = g; }
-    save(); broadcast();
+    save(); broadcast(); gbPushSoon();
     return true;
   });
   handle('profile:setStatus', (ids, status) => {
@@ -3839,14 +3983,7 @@ function setupIPC() {
   handle('handoff:cancelTransfer', (handoffId) => handoff.cancelTransfer(handoffId));
 
   handle('profile:open', async (ids, opts = {}) => {
-    const errors = [];
-    for (const id of ids) {
-      const r = await openProfile(id, opts);
-      if (!r.ok) errors.push(r.error);
-      // 2.9.45 (Raphaël : « un petit délai au lancement des profils pour pas cramer le VPS ») : 20 s entre deux profils
-      if (ids.length > 1 && id !== ids[ids.length - 1]) { busyNote(`Prochain profil dans 20 s…`); await sleep(20000); }
-    }
-    return { ok: errors.length === 0, errors };
+    return openMany(ids, opts);
   });
   handle('profile:openReady', async () => {
     const ids = store.profiles.filter((p) => p.status === 'ready' && !openSet.has(p.id)).map((p) => p.id);
@@ -3859,7 +3996,7 @@ function setupIPC() {
     if (ids.length) log(`Lancer READY : ${ids.length} profil(s)`, 'info');
     return { ok: errors.length === 0, count: ids.length, errors };
   });
-  handle('profile:close', async (ids) => { await Promise.all(ids.map((id) => closeProfile(id))); return true; });
+  handle('profile:close', (ids) => closeMany(ids));
 
   // ── 2.9.90 : ban à vie + recours (actions UI) ──
   // profile:markBanned → marquage manuel (bouton « Compte banni » dans l'UI) ; source = 'manual'
@@ -4319,7 +4456,7 @@ function setupIPC() {
 
   // Paramètres
   handle('settings:save', (data = {}) => {
-    const allowed = ['browserPath', 'browserEngine', 'profilesDir', 'startUrl', 'gbUrl', 'theme', 'dotbToken', 'proxyTimeout', 'warmIntensity', 'warmPaused', 'closeWelcome', 'scalencyDir', 'startUrls', 'fpEnabled', 'notify', 'ecoRam', 'lightMode', 'uiPriority', 'autoWarm', 'allow3pCookies', 'autoPrudence', 'memorySaver', 'autoUpdate', 'morningCheck', 'pubAlert', 'gbKey', 'vintedIcon', 'shieldsOffVinted', 'autoStart', 'nightlyRestart', 'shieldsOffAll', 'nightShein', 'autoRaise', 'dotbRange', 'nightWarm', 'sourcingEdge', 'recoursUrl', 'recoursTemplate'];
+    const allowed = ['browserPath', 'browserEngine', 'profilesDir', 'startUrl', 'gbUrl', 'theme', 'dotbToken', 'proxyTimeout', 'warmIntensity', 'warmPaused', 'closeWelcome', 'scalencyDir', 'startUrls', 'fpEnabled', 'notify', 'ecoRam', 'lightMode', 'uiPriority', 'closeToTray', 'autoWarm', 'allow3pCookies', 'autoPrudence', 'memorySaver', 'autoUpdate', 'morningCheck', 'pubAlert', 'gbKey', 'vintedIcon', 'shieldsOffVinted', 'autoStart', 'nightlyRestart', 'shieldsOffAll', 'nightShein', 'autoRaise', 'dotbRange', 'nightWarm', 'sourcingEdge', 'recoursUrl', 'recoursTemplate'];
     for (const k of allowed) if (k in data) store.settings[k] = data[k];
     if ('profilesDir' in data) {
       store.settings.profilesDir = data.profilesDir || DEFAULT_PROFILES_DIR;
@@ -4333,6 +4470,9 @@ function setupIPC() {
     return true;
   });
   handle('gb:push', () => gbPush(true));
+
+  // Historique 24 h
+  handle('optim:history', () => history.series());
 
   // Alertes Discord
   handle('discord:save', async (raw) => {
@@ -4446,6 +4586,7 @@ app.whenReady().then(() => {
   log(`GB Browser ${app.getVersion()} démarré (Electron ${process.versions.electron})`);
   setupIPC();
   createWindow();
+  setupTray();
   if (store.settings.uiPriority) mainWindow.webContents.once('did-finish-load', applyPriorities);
   const b = browsers.detect(store.settings.browserPath);
   if (b) log(`Navigateur : ${b.name} (${b.path})`);
@@ -4469,7 +4610,7 @@ app.whenReady().then(() => {
   setInterval(() => raiseTick().catch(() => {}), 10 * 60e3);
   setTimeout(() => syncGbExtension().catch(() => {}), 90e3);
   setInterval(() => syncGbExtension().catch(() => {}), 30 * 60e3); // nouvelle version sur le site → installée en 30 min max
-  setInterval(() => gbCommandsTick().catch(() => {}), 60e3); // ordres du connecteur Claude
+  setInterval(() => gbCommandsTick().catch(() => {}), 15e3); // ordres du site : bot GB, dashboard, connecteur Claude
   setTimeout(() => dotbAutoUpdate().catch(() => {}), 2 * 60e3); setInterval(() => dotbAutoUpdate().catch(() => {}), 30 * 60e3); // 2.9.52 : mise à jour auto de DotB
   // Nouvelles fenêtres ouvertes dans un profil : on leur remet l'icône Vinted
   setInterval(() => { for (const id of openSet) applyTaskbarIcon(id).catch(() => {}); }, 30000);
@@ -4478,7 +4619,9 @@ app.whenReady().then(() => {
   setTimeout(() => refreshRealIp().then(checkConflicts).catch(() => {}), 8000);
   // VPS saturé pendant 5 min → alerte
   { const cpu = optimize.cpuMeter(), watch = new LoadWatch(notify); cpu();
-    setInterval(() => watch.sample(cpu(), Math.round(100 * (1 - os.freemem() / os.totalmem()))), 60e3); }
+    const ramPct = () => Math.round(100 * (1 - os.freemem() / os.totalmem()));
+    setTimeout(() => { lastLoad = { cpu: optimize.cpuPercent(), ram: ramPct() }; }, 5000);
+    setInterval(() => { lastLoad = { cpu: cpu(), ram: ramPct() }; watch.sample(lastLoad.cpu, lastLoad.ram); history.add(lastLoad.cpu, lastLoad.ram, openSet.size); }, 60e3); }
   setupUpdater();
   applyAutoStart();
   // 2.9.23 (25/11, Raphaël) : à CHAQUE lancement (démarrage Windows, mise à jour, relance à la main) — profil Sourcing tout de suite,
@@ -4489,8 +4632,9 @@ app.whenReady().then(() => {
 });
 
 app.on('second-instance', () => {
-  if (mainWindow) { if (mainWindow.isMinimized()) mainWindow.restore(); mainWindow.focus(); }
+  showMain();
 });
+app.on('activate', showMain); // Mac : clic sur l'icône du Dock
 
 app.on('window-all-closed', () => {
   for (const [, r] of running) if (r.relay) r.relay.stop();

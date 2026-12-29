@@ -1025,6 +1025,8 @@ function pageSettings() {
             <div class="toggle ${s.ecoRam !== false ? 'on' : ''}" data-act="tg-setting" data-k="ecoRam"></div></div>
           <div class="setrow"><div class="st"><b>Mode léger</b><span>Pour un PC qui rame : les profils sans DotB automatique ralentissent quand leur fenêtre est cachée, et les navigateurs laissent passer le reste du PC en premier. Si un warm se bloque sur un profil déjà ouvert, désactive-le. S’applique à la prochaine ouverture des profils.</span></div>
             <div class="toggle ${s.lightMode ? 'on' : ''}" data-act="tg-setting" data-k="lightMode"></div></div>
+          <div class="setrow"><div class="st"><b>Continuer en fond</b><span>La croix cache GB près de l’horloge au lieu de l’arrêter. Pour l’arrêter : clic droit sur l’icône, puis Quitter.</span></div>
+            <div class="toggle ${s.closeToTray !== false ? 'on' : ''}" data-act="tg-setting" data-k="closeToTray"></div></div>
           <div class="setrow"><div class="st"><b>Démarrer avec Windows</b><span>Au démarrage du PC ou du VPS, GB Browser se lance tout seul et rouvre un par un les profils qui étaient ouverts (DotB relancé). Sur un VPS, la session Windows doit s’ouvrir automatiquement.</span></div>
             <div class="toggle ${s.autoStart !== false ? 'on' : ''}" data-act="tg-setting" data-k="autoStart"></div></div>
           <div class="setrow"><div class="st"><b>Redémarrage de nuit (4 h)</b><span>Chaque nuit, les profils ouverts sont fermés puis rouverts un par un : la RAM repart à zéro, DotB et ses automatisations sont relancés. Évite les ralentissements après plusieurs jours.</span></div>
@@ -1189,6 +1191,14 @@ function groupMenu(anchor, ids) {
 // ── Carte Discord (Paramètres) ───────────────────────
 const DISCORD_CATS = [['crash', 'Profil planté ou relancé'], ['proxy', 'Proxy hors ligne, problème d’IP'], ['account', 'Compte déconnecté, restreint ou banni'], ['dotb', 'Problème DotB'], ['order', 'Nouvelle commande'], ['machine', 'VPS saturé plus de 5 min'], ['info', 'Le reste : contrôle du matin, mise à jour prête…']];
 function discordCard(s) {
+  // Relié au site : tout passe par le bot GB, rien à régler ici
+  if (s.hasGbKey) return `<div class="card">
+    <div class="card-head"><div class="hi" style="color:#5865f2;background:rgba(88,101,242,.14)">${ic('bolt')}</div>
+      <div><h3>Bot GB sur Discord</h3><div class="hs">Passe par ton site, avec le bot que tu as déjà.</div></div></div>
+    <div class="setrow"><div class="st"><b>Commandes</b><span><b class="mono" style="display:inline">/vps</b> l’état et les courbes, <b class="mono" style="display:inline">/ouvrir</b> et <b class="mono" style="display:inline">/fermer</b> un groupe ou un profil. Écris <b class="mono" style="display:inline">/organiser</b> une fois pour créer le salon VPS.</span></div></div>
+    ${DISCORD_CATS.filter(([k]) => ['crash', 'proxy', 'machine'].includes(k)).map(([k, l]) => `<div class="setrow"><div class="st"><b>${l}</b><span>Dans le salon Alertes.</span></div><div class="toggle ${s.discordCats[k] ? 'on' : ''}" data-act="discord-cat" data-k="${k}"></div></div>`).join('')}
+    ${s.hasDiscord ? '<div class="card-foot"><button class="btn" data-act="discord-remove">Retirer l’ancien lien Discord</button></div>' : ''}
+  </div>`;
   return `<div class="card">
     <div class="card-head"><div class="hi" style="color:#5865f2;background:rgba(88,101,242,.14)">${ic('pulse')}</div>
       <div><h3>Alertes Discord ${s.hasDiscord ? '<span class="pill green"><span class="pd"></span>connecté</span>' : ''}</h3><div class="hs">Reçois les problèmes sur ton téléphone, dans le salon de ton choix.</div></div></div>
@@ -2004,7 +2014,48 @@ document.addEventListener('input', (e) => {
   if (id && $('#main').contains(e.target)) S.drafts[id] = e.target.value;
 });
 
+// ── Recherche rapide (Ctrl+K) ────────────────────────
+const flat = (s) => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+function quickItems() {
+  const go = (page) => () => goPage(page), names = groupNames(), ps = S.data.profiles;
+  return [
+    ...ps.map((p) => ({ icon: 'users', label: p.name, num: String(p.num), sub: `${pcode(p.num)}${p.group ? ' · ' + p.group : ''}`, hint: p.banned ? 'Banni' : p.open ? 'Afficher' : 'Ouvrir', run: async () => {
+      if (p.banned) return toast('Profil banni : utilise la page Profils', 'err');
+      if (!p.open) return openProfiles([p.id]);
+      const r = await gb.invoke('profile:show', p.id); if (r && !r.ok) toast(r.error, 'err'); } })),
+    ...names.map((g) => ({ icon: 'folder', label: g, sub: 'Groupe', hint: 'Voir le groupe', run: () => { S.group = g; S.filter = 'all'; S.search = ''; goPage('profiles'); } })),
+    ...$$('.nav-item').map((a) => ({ icon: 'list', label: [...a.childNodes].filter((n) => n.nodeType === 3 || n.className === 'ni-txt').map((n) => n.firstChild ? n.firstChild.textContent : n.textContent).join('').trim(), sub: 'Page', hint: 'Aller', run: go(a.dataset.page) })),
+    { icon: 'bolt', label: 'Puissance max', sub: 'Action', hint: 'Lancer', run: () => { goPage('optim'); ACTIONS['opt-max'](); } },
+  ];
+}
+function quickFind(q) {
+  const f = flat(q.trim()), n = f.replace(/^p?0*(?=\d)/, ''), all = quickItems();
+  if (!f) return all.slice(0, 9);
+  const score = (x) => { const l = flat(x.label); return x.num && x.num === n ? 0 : l === f ? 1 : l.startsWith(f) ? 2 : l.split(/[\s_-]+/).some((w) => w.startsWith(f)) ? 3 : l.includes(f) ? 4 : flat(x.sub).includes(f) ? 5 : 9; };
+  return all.map((x, i) => [score(x), i, x]).filter((x) => x[0] < 9).sort((a, b) => a[0] - b[0] || a[1] - b[1]).slice(0, 9).map((x) => x[2]);
+}
+function openQuick() {
+  if (!S.data || $('.quick')) return;
+  $('#modal-root').innerHTML = `<div class="overlay quick-ov"><div class="quick" role="dialog" aria-label="Recherche rapide"><input class="input" id="quick-q" placeholder="Numéro, nom, groupe, page…" autocomplete="off"><div class="quick-list"></div></div></div>`;
+  const ov = $('.quick-ov'), input = $('#quick-q'), box = $('.quick-list');
+  let list = [], at = 0;
+  const run = (i) => { const x = list[i]; if (!x) return; closeModal(); x.run(); };
+  const show = () => {
+    box.innerHTML = list.map((x, i) => `<div class="qi ${i === at ? 'on' : ''}" data-i="${i}">${ic(x.icon)}<b>${esc(x.label)}</b><span class="muted">${esc(x.sub)}</span><span class="qh">${x.hint}</span></div>`).join('') || '<div class="qn">Rien trouvé.</div>';
+  };
+  const find = () => { list = quickFind(input.value); at = 0; show(); };
+  input.addEventListener('input', find);
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); if (list.length) at = (at + (e.key === 'ArrowDown' ? 1 : -1) + list.length) % list.length; show(); }
+    else if (e.key === 'Enter') { e.preventDefault(); run(at); }
+  });
+  box.addEventListener('click', (e) => { const el = e.target.closest('[data-i]'); if (el) run(+el.dataset.i); });
+  ov.addEventListener('mousedown', (e) => { if (e.target === ov) closeModal(); });
+  find(); input.focus();
+}
+
 document.addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); if ($('.quick')) closeModal(); else openQuick(); return; }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
     e.preventDefault();
     const target = { profiles: 'search', proxies: 'proxy-search', journal: 'log-search' }[S.page];
@@ -2021,6 +2072,7 @@ document.addEventListener('dblclick', (e) => {
   if (row && !e.target.closest('button,input,.more,.addtag,.tag,.status-click')) profileModal(prof(row.dataset.row));
 });
 
+$('#quick-btn').addEventListener('click', openQuick);
 $('#open-gb').addEventListener('click', () => gb.invoke('app:openExternal', S.data ? S.data.settings.gbUrl : 'https://app.groupebarbaray.com'));
 $$('[data-icon]').forEach((el) => { el.innerHTML = ic(el.dataset.icon); });
 
