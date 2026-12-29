@@ -415,3 +415,7 @@ tr.banned-row .pcell .pname { text-decoration: line-through; opacity: .78; }
 .opt-bar.warn i { background: var(--orange); }
 .opt-bar.hot i { background: var(--red); }
 .opt-advice { padding: 14px 18px; font-size: 13px; line-height: 1.55; }
+
+/* ── Groupes ── */
+.groupbar .muted { font-size: 12px; color: var(--text-3); margin-right: 4px; }
+.groupbar .ga { margin-left: auto; display: flex; gap: 6px; }

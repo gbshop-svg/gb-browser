@@ -7,6 +7,7 @@ const S = {
   page: 'profiles',
   filter: 'all',
   search: '',
+  group: '',         // groupe affiché ('' = tous)
   proxyFilter: 'all',
   proxySearch: '',
   logFilter: 'all',
@@ -300,7 +301,8 @@ function filteredProfiles() {
   const q = S.search.trim().toLowerCase();
   return S.data.profiles
     .filter((p) => (S.filter === 'all' ? true : S.filter === 'open' ? p.open : S.filter === 'banned' ? p.banned : p.status === S.filter))
-    .filter((p) => !q || [p.name, p.notes, p.px && p.px.label, p.proxyTest && p.proxyTest.ip, pcode(p.num), p.dotbAccountLabel, ...(p.tags || [])].join(' ').toLowerCase().includes(q))
+    .filter((p) => !S.group || p.group === S.group)
+    .filter((p) => !q || [p.name, p.group, p.notes, p.px && p.px.label, p.proxyTest && p.proxyTest.ip, pcode(p.num), p.dotbAccountLabel, ...(p.tags || [])].join(' ').toLowerCase().includes(q))
     .sort((a, b) => a.num - b.num);
 }
 
@@ -308,6 +310,7 @@ function pageProfiles() {
   const d = S.data;
   const ps = d.profiles;
   const openN = ps.filter((p) => p.open).length;
+  if (S.group && !ps.some((p) => p.group === S.group)) S.group = ''; // groupe vidé ou renommé
   const list = filteredProfiles();
   const allSel = list.length > 0 && list.every((p) => S.selected.has(p.id));
   const linked = ps.filter((p) => p.dotbAccountId).length;
@@ -361,10 +364,12 @@ function pageProfiles() {
         ${chips.map((c) => `<span class="chip ${S.filter === c.k ? 'active' : ''}" data-filter="${c.k}">${c.color ? `<span class="cd" style="background:${c.color}"></span>` : ''}${c.label} <span class="n">${c.n}</span></span>`).join('')}
         <div class="search">${ic('search')}<input id="search" placeholder="Rechercher nom, note, IP…" value="${esc(S.search)}"><span class="kbd">Ctrl F</span></div>
       </div>
+      ${groupBar(ps)}
       ${S.selected.size ? `<div class="bulk">
         <span class="n">${S.selected.size} sélectionné(s)</span>
         <button class="btn sm" data-act="bulk-open">${ic('play')}Ouvrir</button>
         <button class="btn sm" data-act="bulk-close">${ic('square')}Fermer</button>
+        <button class="btn sm" data-act="bulk-group">${ic('folder')}Groupe</button>
         <button class="btn sm" data-act="bulk-status">${ic('tag')}Statut</button>
         <button class="btn sm" data-act="bulk-warm">${ic('flame')}Warm</button>
         <button class="btn sm" data-act="bulk-auto">${ic('bolt')}Options auto</button>
@@ -1096,6 +1101,8 @@ function pageSettings() {
           </div>
         </div>
 
+        ${discordCard(s)}
+
         <div class="card">
           <div class="card-head"><div class="hi">${ic('download')}</div>
             <div><h3>Import depuis Scalency</h3><div class="hs">Dossier où Scalency range ses profils Brave.</div></div></div>
@@ -1158,6 +1165,39 @@ function statusMenu(anchor, ids) {
   openMenu(anchor, [{ header: 'Statut' }, ...STATUSES.map((s) => ({ label: s.label, dot: s.color, run: () => gb.invoke('profile:setStatus', ids, s.k) })),
     '-', { label: 'Aucun statut', run: () => gb.invoke('profile:setStatus', ids, 'none') }]);
 }
+// ── Groupes de profils ───────────────────────────────
+function groupNames() { return [...new Set(S.data.profiles.map((p) => p.group).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'fr', { numeric: true })); }
+function groupBar(ps) {
+  const names = groupNames();
+  if (!names.length) return '';
+  return `<div class="toolbar groupbar"><span class="muted">Groupes</span>
+    ${names.map((g) => { const l = ps.filter((p) => p.group === g); return `<span class="chip ${S.group === g ? 'active' : ''}" data-act="group-show" data-g="${esc(g)}">${esc(g)} <span class="n">${l.filter((p) => p.open).length}/${l.length}</span></span>`; }).join('')}
+    ${S.group ? `<span class="ga"><button class="btn sm primary" data-act="group-open">${ic('play')}Ouvrir le groupe</button><button class="btn sm" data-act="group-close">${ic('square')}Fermer le groupe</button><button class="btn sm" data-act="group-rename">${ic('edit')}Renommer</button></span>` : ''}</div>`;
+}
+function groupModal(title, value, done) {
+  const ov = modal(title, `<div class="field"><label>Nom du groupe</label><input class="input" id="gr-name" maxlength="40" value="${esc(value)}" placeholder="Matin, Lot 1…"></div>`,
+    '<button class="btn" data-close>Annuler</button><button class="btn primary" id="gr-ok">Enregistrer</button>');
+  const ok = async () => { const v = $('#gr-name', ov).value.trim(); if (!v) return toast('Donne un nom au groupe', 'err'); closeModal(); await done(v); };
+  $('#gr-ok', ov).addEventListener('click', ok);
+  $('#gr-name', ov).addEventListener('keydown', (e) => { if (e.key === 'Enter') ok(); });
+}
+function groupMenu(anchor, ids) {
+  const set = (g) => gb.invoke('profile:setGroup', ids, g);
+  openMenu(anchor, [{ header: `${ids.length} profil(s)` }, ...groupNames().map((g) => ({ label: g, icon: 'folder', run: () => set(g) })),
+    '-', { label: 'Nouveau groupe…', icon: 'plus', run: () => groupModal('Nouveau groupe', '', set) }, { label: 'Retirer du groupe', run: () => set('') }]);
+}
+// ── Carte Discord (Paramètres) ───────────────────────
+const DISCORD_CATS = [['crash', 'Profil planté ou relancé'], ['proxy', 'Proxy hors ligne, problème d’IP'], ['account', 'Compte déconnecté, restreint ou banni'], ['dotb', 'Problème DotB'], ['order', 'Nouvelle commande'], ['machine', 'VPS saturé plus de 5 min'], ['info', 'Le reste : contrôle du matin, mise à jour prête…']];
+function discordCard(s) {
+  return `<div class="card">
+    <div class="card-head"><div class="hi" style="color:#5865f2;background:rgba(88,101,242,.14)">${ic('pulse')}</div>
+      <div><h3>Alertes Discord ${s.hasDiscord ? '<span class="pill green"><span class="pd"></span>connecté</span>' : ''}</h3><div class="hs">Reçois les problèmes sur ton téléphone, dans le salon de ton choix.</div></div></div>
+    <div class="card-body"><div class="field"><label>Lien du webhook</label>
+      <div class="input-row"><input class="input mono" type="password" id="set-discord" placeholder="${s.hasDiscord ? 'Lien enregistré. Colle-en un autre pour le remplacer' : 'https://discord.com/api/webhooks/…'}"><button class="btn primary" data-act="discord-save">${ic('check')}Connecter</button></div>
+      <div class="hint">Sur Discord : Paramètres du salon › Intégrations › Webhooks › Nouveau webhook › Copier l’URL. Prends un salon privé, et ne partage pas ce lien.</div></div></div>
+    ${s.hasDiscord ? DISCORD_CATS.map(([k, l]) => `<div class="setrow"><div class="st"><b>${l}</b></div><div class="toggle ${s.discordCats[k] ? 'on' : ''}" data-act="discord-cat" data-k="${k}"></div></div>`).join('') + `<div class="card-foot"><button class="btn" data-act="discord-remove">Déconnecter</button><button class="btn" data-act="discord-test">Envoyer un test</button></div>` : ''}
+  </div>`;
+}
 function tagPopover(anchor, p) {
   const root = $('#menu-root');
   root.innerHTML = '<div class="popover menu"><input class="input" id="tag-input" placeholder="Nouveau tag…"><button class="btn sm primary" id="tag-ok">Ajouter</button></div>';
@@ -1210,6 +1250,7 @@ function profileModal(p) {
       <div class="field"><label>Statut</label><select class="input" id="pm-status"><option value="none">—</option>${STATUSES.map((s) => `<option value="${s.k}" ${p.status === s.k ? 'selected' : ''}>${s.label}</option>`).join('')}</select></div>
     </div>
     ${isNew ? '<div class="field"><label>Nombre de profils à créer</label><input class="input" id="pm-count" type="number" min="1" max="100" value="1"><div class="hint">Au-delà de 1, les profils sont numérotés : « nom 1 », « nom 2 »…</div></div>' : ''}
+    <div class="field"><label>Groupe</label><input class="input" id="pm-group" list="pm-groups" maxlength="40" value="${esc(p.group || '')}" placeholder="Aucun"><datalist id="pm-groups">${groupNames().map((g) => `<option value="${esc(g)}"></option>`).join('')}</datalist></div>
     <div class="field"><label>Tags</label><input class="input" id="pm-tags" value="${esc((p.tags || []).join(', '))}" placeholder="femme, vintage (séparés par des virgules)"></div>
     <div class="field"><label>Proxy</label>
       <div class="input-row"><input class="input mono" id="pm-proxy" value="${esc(p.proxy || '')}" placeholder="ip:port:identifiant:motdepasse — vide = IP réelle du PC"><button class="btn" id="pm-test">${ic('pulse')}Tester</button></div>
@@ -1237,6 +1278,7 @@ function profileModal(p) {
     const data = {
       name: $('#pm-name', ov).value.trim() || (isNew ? '' : p.name),
       status: $('#pm-status', ov).value,
+      group: $('#pm-group', ov).value.trim(),
       tags: $('#pm-tags', ov).value.split(',').map((t) => t.trim()).filter(Boolean),
       proxy: $('#pm-proxy', ov).value.trim(),
       dotbAccountId: dotbId,
@@ -1659,6 +1701,33 @@ const ACTIONS = {
   },
   'bulk-open': () => openProfiles([...S.selected]),
   'bulk-close': () => gb.invoke('profile:close', [...S.selected]),
+  'bulk-group': (el) => groupMenu(el, [...S.selected]),
+  'group-show': (el) => { S.group = S.group === el.dataset.g ? '' : el.dataset.g; render(); },
+  'group-open': () => {
+    const ids = S.data.profiles.filter((p) => p.group === S.group && !p.open && !p.launching && !p.banned).map((p) => p.id);
+    if (!ids.length) return toast('Tous les profils de ce groupe sont déjà ouverts');
+    toast(`Ouverture de ${ids.length} profil(s), un toutes les 20 s`);
+    openProfiles(ids);
+  },
+  'group-close': () => {
+    const ids = S.data.profiles.filter((p) => p.group === S.group && p.open).map((p) => p.id);
+    if (!ids.length) return toast('Aucun profil ouvert dans ce groupe');
+    if (confirm(`Fermer les ${ids.length} profil(s) ouverts du groupe « ${S.group} » ?`)) gb.invoke('profile:close', ids);
+  },
+  'group-rename': () => { const old = S.group; groupModal('Renommer le groupe', old, (name) => { const ids = S.data.profiles.filter((p) => p.group === old).map((p) => p.id); S.group = name; return gb.invoke('profile:setGroup', ids, name); }); },
+  'discord-save': async (el) => {
+    const v = $('#set-discord').value.trim();
+    if (!v) return toast('Colle le lien du webhook', 'err');
+    el.disabled = true;
+    const r = await gb.invoke('discord:save', v);
+    el.disabled = false;
+    if (!r.ok) return toast(r.error, 'err');
+    delete S.drafts['set-discord']; render();
+    toast('Discord connecté : regarde ton salon', 'ok');
+  },
+  'discord-test': async () => { const r = await gb.invoke('discord:test'); toast(r.ok ? 'Message envoyé sur Discord' : r.error, r.ok ? 'ok' : 'err'); },
+  'discord-remove': async () => { if (confirm('Arrêter les alertes Discord ?')) await gb.invoke('discord:remove'); },
+  'discord-cat': (el) => gb.invoke('discord:cat', el.dataset.k, !el.classList.contains('on')),
   'bulk-status': (el) => statusMenu(el, [...S.selected]),
   'bulk-delete': () => {
     if (confirm(`Supprimer ${S.selected.size} profil(s) ?\nLeurs cookies et données seront effacés définitivement.`)) {
@@ -1880,7 +1949,7 @@ setInterval(() => { document.querySelectorAll('.warm-chrono').forEach((e) => { e
 
 document.addEventListener('click', (e) => {
   const inMenu = e.target.closest('.menu');
-  const opener = e.target.closest('[data-act="row-menu"],[data-act="bulk-status"],[data-act="row-status"],[data-act="add-tag"],[data-act="bulk-auto"],[data-act="acc-menu"]');
+  const opener = e.target.closest('[data-act="row-menu"],[data-act="bulk-status"],[data-act="bulk-group"],[data-act="row-status"],[data-act="add-tag"],[data-act="bulk-auto"],[data-act="acc-menu"]');
   if (!inMenu && !opener) closeMenu();
 
   const nav = e.target.closest('.nav-item');

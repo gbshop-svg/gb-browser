@@ -15,18 +15,27 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
       - run: npm install
       - run: node test/cdp.js
+      - run: node test/discord.js
+      - name: Secrets lisibles après le changement de moteur
+        shell: bash
+        run: |
+          D="$RUNNER_TEMP/coffre"; mkdir -p "$D" "$RUNNER_TEMP/ancien"; D=$(cygpath -w "$D")
+          (cd "$RUNNER_TEMP/ancien" && npm init -y >/dev/null && npm install electron@28.3.3 >/dev/null)
+          "$RUNNER_TEMP/ancien/node_modules/.bin/electron" test/coffre.js ecrire "$D"
+          npx electron test/coffre.js lire "$D"
       - run: npx electron test/smoke.js
         env:
           SHOT: ${{ github.workspace }}\optim.png
       - uses: actions/upload-artifact@v4
         with:
           name: capture-optimisation
-          path: optim.png
+          path: optim*.png
       - run: node test/winicon.js
       - run: npx electron-builder --win nsis --publish never
+      - run: node test/installe.js
       - uses: actions/upload-artifact@v4
         with:
           name: GB-Browser-essai-windows
