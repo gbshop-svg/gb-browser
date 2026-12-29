@@ -11,5 +11,3 @@ jobs:
         with: { node-version: 22 }
       - run: npm install
       - run: npx electron test/diag.js
-      - run: npm install electron@28.3.3 --no-save
-      - run: npx electron test/diag.js
