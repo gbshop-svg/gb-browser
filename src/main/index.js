@@ -3039,19 +3039,27 @@ async function chercherOublies(now = Date.now()) {
 }
 
 // ── Mise à jour la nuit : comptes fermés, plus rien en cours, GB s'installe et revient tout seul ──
-let majCherche = '';
-function majDeNuit() {
+let majCherche = '', majEnCours = false;
+async function majDeNuit() {
+  if (majEnCours) return;
   if (!updater || store.settings.autoUpdate === false || store.settings.majNuit === false) return;
   const h = parisNow(), d = today();
   const heure = nightOn() ? h.h < 4 && (h.h > 0 || h.m >= 20) && store.nightStartedDay === d && store.recoursDay === d : h.h === 3;
   if (!heure || nightRunning || suiviBusy || busy.size || launching.size || openQueue.size || (lot && lot.on)) return;
   if (updateState.status !== 'ready') { if (majCherche !== d) { majCherche = d; updater.checkForUpdates().catch(() => {}); } return; }
+  // La nuit, un compte encore ouvert (warm, ouverture à la main) fait attendre : GB arrêté, son proxy serait coupé.
+  if (nightOn() && [...openSet].some((id) => !(findProfile(id) || {}).sourcing)) return;
   const v = updateState.version, m = store.majNuit && store.majNuit.v === v ? store.majNuit : { v, n: 0 };
   if (m.n >= 2) return; // deux essais ratés : on n'insiste pas, l'installation à la main reste possible
-  store.majNuit = { v, n: m.n + 1, at: new Date().toISOString() }; save(); flushSave();
+  majEnCours = true;
+  store.majNuit = { v, n: m.n + 1, at: new Date().toISOString() }; save();
   log(`Mise à jour de nuit : installation de GB Browser ${v}`, 'info');
+  // Ce qui reste ouvert (Sourcing, ou les comptes si le mode nuit est coupé) est fermé proprement et rouvre au retour de GB.
+  for (const id of [...openSet]) await closeProfile(id, { quiet: true, keepInList: true }).catch(() => {});
+  flushSave();
   forceQuit = true;
   updater.quitAndInstall(true, true); // silencieux, puis GB se relance
+  setTimeout(() => { majEnCours = false; forceQuit = false; reopenAfterBoot().catch(() => {}); }, 5 * 60e3); // toujours là : l'installation n'a pas démarré
 }
 function bilanMajNuit() {
   const m = store.majNuit; if (!m || m.dit) return;
@@ -5157,7 +5165,7 @@ app.whenReady().then(() => {
   setInterval(() => { menageSourcing().catch(() => {}); fermerApresWarm().catch(() => {}); }, 60e3);
   setInterval(() => { if (openSet.size) ramFraiche(240e3).catch(() => {}); }, 5 * 60e3);
   setInterval(() => chercherOublies().catch(() => {}), 10 * 60e3);
-  setInterval(() => { try { majDeNuit(); } catch (e) { log(`Mise à jour de nuit : ${e.message}`, 'warn'); } }, 5 * 60e3);
+  setInterval(() => majDeNuit().catch((e) => { majEnCours = false; log(`Mise à jour de nuit : ${e.message}`, 'warn'); }), 5 * 60e3);
   setTimeout(bilanMajNuit, 60e3);
   setInterval(() => optimAuto().catch(() => {}), 2 * 3600e3);
   setInterval(() => pubWatch().catch(() => {}), 300000);
