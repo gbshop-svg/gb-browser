@@ -29,7 +29,7 @@ function murAge(s) { const n = Math.round((Date.now() - s.at) / 1000); return n 
 function tuile(p) {
   const s = S.mur.shots[p.id] || {}, bad = souci(p), b = (act, icon, t) => `<button class="btn icon ghost" data-act="${act}" data-id="${p.id}" title="${t}" aria-label="${t}">${ic(icon)}</button>`;
   return `<div class="ecran${bad ? ' souci' : ''}">
-    <button class="vue" data-act="show" data-id="${p.id}" title="Afficher ${esc(p.name)}">${s.img ? `<img src="${s.img}" alt="Écran de ${esc(p.name)}">` : `<span>${s.ko ? 'Écran pas lisible pour l’instant' : 'Lecture de l’écran…'}</span>`}${p.busy ? `<em><span class="spin"></span>${esc(p.busy)}</em>` : ''}</button>
+    <button class="vue" data-act="show" data-id="${p.id}" title="Afficher ${esc(p.name)}">${s.img ? `<img src="${s.img}" alt="Écran de ${esc(p.name)}">` : `<span>${s.ko ? 'Fenêtre cachée : clique pour l’afficher' : 'Lecture de l’écran…'}</span>`}${p.busy ? `<em><span class="spin"></span>${esc(p.busy)}</em>` : ''}</button>
     <div class="ep"><b>${p.num}</b><div><div class="en">${esc(p.name)}</div><div class="es">${bad ? `<span class="bad">${bad}</span>` : s.img ? `${esc(s.site || '')}${s.ko ? ', ancienne image' : `, ${murAge(s)}`}` : ''}</div></div>
       ${p.sourcing ? '' : b('mur-vinted', 'refresh', 'Recharger Vinted') + b('mur-dotb', 'bolt', 'Relancer DotB')}${b('mur-relancer', 'power', 'Relancer le profil')}</div>
   </div>`;

@@ -1,18 +1,39 @@
 # Fabrique GB-Browser-Setup.exe (Windows) et GB-Browser.dmg (macOS)
-# et les publie dans une Release GitHub à chaque tag vX.Y.Z.
+# et les publie dans une Release GitHub dès qu'une nouvelle version (package.json) arrive sur main.
+# Même version que la dernière publiée : rien ne se passe. « Run workflow » force une nouvelle fabrication.
 # GB Browser installé se met ensuite à jour tout seul depuis ces Releases.
 name: Release
 
 on:
   push:
+    branches: [main]
     tags: ['v*']
   workflow_dispatch:
 
 permissions:
   contents: write
 
+concurrency:
+  group: release
+
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      neuve: ${{ steps.v.outputs.neuve }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          V=v$(node -p "require('./package.json').version")
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = branch ] && gh release view "$V" >/dev/null 2>&1; then N=non; else N=oui; fi
+          echo "$V à publier : $N"; echo "neuve=$N" >> "$GITHUB_OUTPUT"
+
   build-win:
+    needs: version
+    if: needs.version.outputs.neuve == 'oui'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -25,6 +46,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   build-mac:
+    needs: version
+    if: needs.version.outputs.neuve == 'oui'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4

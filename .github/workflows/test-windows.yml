@@ -19,6 +19,8 @@ jobs:
       - run: npm install
       - run: node test/cdp.js
       - run: node test/discord.js
+      - run: node test/reparation.js
+      - run: node test/defender.js
       - name: Secrets lisibles après le changement de moteur
         shell: bash
         run: |

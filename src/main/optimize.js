@@ -1,7 +1,8 @@
 'use strict';
 // Page Optimisation : mesure la machine et applique les réglages de vitesse (Windows).
 // Tout ce qui touche à Windows est mémorisé avant, et remis comme avant avec « Annuler ».
-// Jamais touché : antivirus, pare-feu, mises à jour Windows, cookies et sessions des profils.
+// Antivirus : seule la vitesse de ses analyses complètes est réglable, à la demande ; la protection n'est jamais coupée, aucun dossier n'est exclu.
+// Jamais touché : pare-feu, mises à jour Windows, cookies et sessions des profils.
 const os = require('os');
 const fs = require('fs');
 const path = require('path');
@@ -96,6 +97,32 @@ async function restoreSystem(backup) {
   for (let i = 0; i < EFFECTS.length; i++) await regWrite(EFFECTS[i], backup.fx[i]);
 }
 
+// ── Windows Defender : analyses planifiées plus lentes, protection en temps réel inchangée ──
+const psEnv = () => { const e = { ...process.env }; for (const k of Object.keys(e)) if (/^psmodulepath$/i.test(k)) delete e[k]; return e; }; // sinon les modules de PowerShell 7 gênent
+const ps = (code, timeout = 40000) => new Promise((resolve) => {
+  execFile('powershell', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(`$ProgressPreference='SilentlyContinue';${code}`, 'utf16le').toString('base64')], { windowsHide: true, timeout, env: psEnv() }, (err, out) => resolve({ ok: !err, out: String(out || '') }));
+});
+async function readDefender() {
+  if (!WIN) return null;
+  const { out } = await ps("$p=Get-MpPreference -ErrorAction Stop; 'GB|'+[int]$p.ScanAvgCPULoadFactor+'|'+[int][bool]$p.EnableLowCpuPriority+'|'+[int][bool]$p.DisableRealtimeMonitoring");
+  const m = /GB\|(\d+)\|([01])\|([01])/.exec(out);
+  return m ? { load: +m[1], low: m[2] === '1', off: m[3] === '1', calm: +m[1] > 0 && +m[1] <= 20 && m[2] === '1' } : null;
+}
+async function defenderCalm(on, backup) {
+  const avant = await readDefender();
+  if (!avant) return { ok: false, error: 'Windows Defender n’est pas là, ou un autre antivirus le remplace' };
+  const v = on ? { load: 20, low: true } : backup || { load: 50, low: false };
+  const set = `Set-MpPreference -ScanAvgCPULoadFactor ${Math.max(0, Math.min(100, parseInt(v.load, 10) || 0))} -EnableLowCpuPriority $${v.low ? 'true' : 'false'}`;
+  const fait = async () => { const a = await readDefender(); return a && a.load === v.load && a.low === !!v.low ? a : null; };
+  await ps(set);
+  let apres = await fait();
+  if (!apres) { // il faut les droits administrateur : Windows demande lui-même la permission
+    await ps(`Start-Process powershell -Verb RunAs -WindowStyle Hidden -Wait -ArgumentList '-NoProfile -Command "${set}"'`, 90000);
+    apres = await fait();
+  }
+  return apres ? { ok: true, backup: { load: avant.load, low: avant.low } } : { ok: false, error: 'Windows a refusé : il faut accepter la demande d’administrateur' };
+}
+
 // ── Caches des profils ──
 async function dirSize(d) {
   let n = 0, items;
@@ -124,4 +151,4 @@ async function cleanCaches(dirs, stillClosed = () => true) {
 const P = os.constants.priority;
 function setPriority(pid, level) { try { if (pid) os.setPriority(pid, P[level]); return true; } catch { return false; } }
 
-module.exports = { cpuPercent, cpuMeter, disk, waitCalm, topProcesses, groupProcesses, readSystem, applySystem, restoreSystem, cleanCaches, setPriority };
+module.exports = { readDefender, defenderCalm, cpuPercent, cpuMeter, disk, waitCalm, topProcesses, groupProcesses, readSystem, applySystem, restoreSystem, cleanCaches, setPriority };

@@ -26,7 +26,7 @@ app.whenReady().then(async () => {
     servers[4].closeAllConnections(); servers[4].close(); await wait(16000);
     assert.strictEqual(await open(), 4, 'fermeture réelle non détectée');
     // chaque page s'affiche ; le journal survit aux mises à jour
-    for (const pg of ['profiles', 'proxies', 'extensions', 'journal', 'settings', 'health', 'accounts', 'sync', 'dotb', 'optim']) assert(await js(`goPage('${pg}'); return document.querySelector('#main').innerText.length > 20`), 'page ' + pg);
+    for (const pg of ['profiles', 'mur', 'proxies', 'extensions', 'journal', 'settings', 'health', 'accounts', 'sync', 'dotb', 'optim']) assert(await js(`goPage('${pg}'); return document.querySelector('#main').innerText.length > 20`), 'page ' + pg);
     assert(await js("goPage('settings'); return !!document.querySelector('[data-k=lightMode]')"), 'réglage mode léger');
     await js("document.querySelector('[data-k=lightMode]').click()"); await wait(900);
     assert.strictEqual(await js("return S.data.settings.lightMode === true && S.data.logs.length > 0"), true, 'mode léger enregistré');

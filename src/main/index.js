@@ -1863,7 +1863,7 @@ async function gbCommandsTick() {
       // 2.9.99 — Contrôle à distance (Raphaël, 29/12) : gestes déclenchés depuis le dashboard SaaS /controle.
       // 6 gestes : capture (screenshot), vinted (recharge), dotb (relance auto), relancer (close+open),
       // ram (ferme les onglets inutiles), warm (lance un warm de 10 min). Résultat renvoyé via POST /api/gb/commands.
-      if (c.action === 'distance') {
+      if (c.action === 'distance' && c.geste === 'warm') { // les autres gestes : runGeste (publication en cours protégée, écran après coup)
         const p = resolveProfiles(c.profils)[0];
         const geste = String(c.geste || '');
         let ok = false, result = '';
@@ -4707,7 +4707,7 @@ function setupIPC() {
 
   // Paramètres
   handle('settings:save', (data = {}) => {
-    const allowed = ['browserPath', 'browserEngine', 'profilesDir', 'startUrl', 'gbUrl', 'theme', 'dotbToken', 'proxyTimeout', 'warmIntensity', 'warmPaused', 'closeWelcome', 'scalencyDir', 'startUrls', 'fpEnabled', 'notify', 'ecoRam', 'lightMode', 'uiPriority', 'closeToTray', 'autoWarm', 'allow3pCookies', 'autoPrudence', 'memorySaver', 'autoUpdate', 'morningCheck', 'pubAlert', 'gbKey', 'vintedIcon', 'shieldsOffVinted', 'autoStart', 'nightlyRestart', 'shieldsOffAll', 'nightShein', 'autoRaise', 'dotbRange', 'nightWarm', 'sourcingEdge', 'recoursUrl', 'recoursTemplate', 'autoRepair'];
+    const allowed = ['browserPath', 'browserEngine', 'profilesDir', 'startUrl', 'gbUrl', 'theme', 'dotbToken', 'proxyTimeout', 'warmIntensity', 'warmPaused', 'closeWelcome', 'scalencyDir', 'startUrls', 'fpEnabled', 'notify', 'ecoRam', 'lightMode', 'uiPriority', 'closeToTray', 'autoWarm', 'allow3pCookies', 'autoPrudence', 'memorySaver', 'autoUpdate', 'morningCheck', 'pubAlert', 'gbKey', 'vintedIcon', 'shieldsOffVinted', 'autoStart', 'nightlyRestart', 'shieldsOffAll', 'nightShein', 'autoRaise', 'dotbRange', 'nightWarm', 'sourcingEdge', 'recoursUrl', 'recoursTemplate', 'autoRepair', 'autoOptim'];
     for (const k of allowed) if (k in data) store.settings[k] = data[k];
     if ('profilesDir' in data) {
       store.settings.profilesDir = data.profilesDir || DEFAULT_PROFILES_DIR;
@@ -4748,6 +4748,11 @@ function setupIPC() {
   handle('optim:status', (o) => optimStatus(o || {}));
   handle('optim:top', () => optimize.topProcesses());
   handle('optim:max', () => optimMax());
+  handle('optim:defender', async (on) => {
+    const r = await optimize.defenderCalm(!!on, store.defenderBackup);
+    if (r.ok) { if (on) { if (!store.defenderBackup) store.defenderBackup = r.backup; } else delete store.defenderBackup; save(); log(on ? 'Windows Defender : analyses limitées à 20 % du processeur, protection toujours active' : 'Windows Defender : réglage d’origine remis', 'success'); }
+    return r;
+  });
   handle('optim:undo', () => optimUndo());
   handle('optim:clean', () => optimClean());
   handle('settings:pickBrowser', async () => {
@@ -4786,12 +4791,13 @@ function applyPriorities() {
   if (mainWindow && !mainWindow.isDestroyed()) optimize.setPriority(mainWindow.webContents.getOSProcessId(), ui);
   for (const [, r] of running) if (r.child && r.child.exitCode === null) optimize.setPriority(r.child.pid, store.settings.lightMode ? 'PRIORITY_BELOW_NORMAL' : 'PRIORITY_NORMAL');
 }
+let optimDefender = null;
 async function optimStatus({ system = false } = {}) {
   if (system || !optimSystem) optimSystem = await optimize.readSystem();
   return {
     cpu: optimize.cpuPercent(), cores: os.cpus().length, cpuName: ((os.cpus()[0] || {}).model || '').trim(),
     ram: { total: os.totalmem(), free: os.freemem() }, disk: await optimize.disk(DATA_DIR),
-    open: openSet.size, system: optimSystem, active: !!store.optimBackup, busy: optimBusy,
+    open: openSet.size, defender: system ? (optimDefender = await optimize.readDefender()) : optimDefender, system: optimSystem, active: !!store.optimBackup, busy: optimBusy,
   };
 }
 async function optimClean() {
@@ -4801,6 +4807,30 @@ async function optimClean() {
   const freed = await optimize.cleanCaches([...byDir.keys()], (d) => !isOpen(byDir.get(d)));
   log(`Optimisation : caches de ${byDir.size} profil(s) fermé(s) vidés (${Math.round(freed / 1048576)} Mo)`, 'success');
   return { freed, profiles: byDir.size };
+}
+/** Petit entretien toutes les 2 h : onglets inutiles, RAM si elle manque, priorités, réglages Windows remis s'ils ont sauté. */
+async function optimAuto() {
+  if (store.settings.autoOptim === false || optimBusy || openQueue.size || launching.size) return false;
+  optimBusy = true;
+  const avant = os.freemem();
+  try {
+    applyPriorities();
+    await purgeAll({ auto: true });
+    if (store.optimBackup) { const st = await optimize.readSystem(); if (st.supported && !(st.power && st.effects)) await optimize.applySystem(); }
+    const d = await optimize.disk(DATA_DIR);
+    if (d && d.free < 15 * 1073741824) await optimClean(); // sinon non : des caches à refaire font travailler l'antivirus
+    const gain = Math.round((os.freemem() - avant) / 1048576);
+    log(`Optimisation automatique faite${gain > 50 ? ` : ${gain} Mo de RAM rendus` : ''}`, 'success');
+    return true;
+  } finally { optimBusy = false; }
+}
+/** VPS saturé : on dit QUI consomme, et on fait l'entretien tout de suite. */
+const GOURMANDS = { MsMpEng: 'l’antivirus Windows Defender', MpDefenderCoreService: 'l’antivirus Windows Defender', TiWorker: 'une mise à jour Windows', TrustedInstaller: 'une mise à jour Windows', SearchIndexer: 'la recherche Windows', brave: 'les profils', chrome: 'les profils' };
+async function vpsSature(title, body) {
+  if (title !== 'VPS saturé') return notify(title, body);
+  const top = (await optimize.topProcesses().catch(() => []))[0];
+  notify(title, body + (top && top.cpu >= 10 ? ` Le plus gourmand : ${GOURMANDS[top.name] || top.name} (${Math.round(top.cpu)} %).` : ''));
+  optimAuto().catch(() => {});
 }
 async function optimMax() {
   if (optimBusy) return { ok: false, error: 'Optimisation déjà en cours' };
@@ -4860,6 +4890,7 @@ app.whenReady().then(() => {
   setTimeout(() => scheduler().catch(() => {}), 20000);
   setInterval(() => dotbWatch().catch(() => {}), 180000);
   setInterval(() => repair.tick().then(broadcast).catch(() => {}), 180000);
+  setInterval(() => optimAuto().catch(() => {}), 2 * 3600e3);
   setInterval(() => pubWatch().catch(() => {}), 300000);
   setInterval(() => gbPush().catch(() => {}), 300000);
   setInterval(() => keepDotbFront().catch(() => {}), 300000);
@@ -4875,7 +4906,7 @@ app.whenReady().then(() => {
   setInterval(() => { if (store.settings.ecoRam !== false) purgeAll({ auto: true }).catch(() => {}); }, 20 * 60e3);
   setTimeout(() => refreshRealIp().then(checkConflicts).catch(() => {}), 8000);
   // VPS saturé pendant 5 min → alerte
-  { const cpu = optimize.cpuMeter(), watch = new LoadWatch(notify); cpu();
+  { const cpu = optimize.cpuMeter(), watch = new LoadWatch((t, b) => vpsSature(t, b).catch(() => {})); cpu();
     const ramPct = () => Math.round(100 * (1 - os.freemem() / os.totalmem()));
     // au démarrage, GB et les profils se lancent : ce pic n'a pas de sens. On mesure une fois calmé, avant le premier envoi (45 s).
     setTimeout(() => { cpu(); setTimeout(() => { lastLoad = { cpu: cpu(), ram: ramPct() }; }, 10000); }, 30000);

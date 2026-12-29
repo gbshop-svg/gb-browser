@@ -66,6 +66,8 @@ window.pageOptim = function pageOptim() {
     <div class="grid2">
       <div class="card">
         <div class="card-head"><div><h3>Réglages</h3></div></div>
+        ${tg('autoOptim', s.autoOptim !== false, 'Optimisation automatique', 'Toutes les 2 h, et dès que le VPS sature : onglets inutiles fermés, RAM rendue si elle manque, réglages vérifiés.')}
+        ${st.defender ? `<div class="setrow"><div class="st"><b>Antivirus plus discret</b><span>Les analyses de Windows Defender visent 20 % du processeur au maximum. La protection reste active.</span></div><div class="toggle ${st.defender.calm ? 'on' : ''}" data-act="opt-def"></div></div>` : ''}
         ${tg('uiPriority', s.uiPriority, 'GB Browser passe en premier', 'L’interface reste réactive même quand les profils travaillent.')}
         ${tg('lightMode', s.lightMode, 'Mode léger', 'Les profils cachés sans DotB automatique ralentissent, et les navigateurs passent après le reste. Si un warm se bloque sur un profil déjà ouvert, coupe-le.')}
         ${tg('ecoRam', s.ecoRam !== false, 'Économie de RAM', 'Un processus par site, cache limité à 100 Mo.')}
@@ -86,6 +88,11 @@ window.pageOptim = function pageOptim() {
 Object.assign(ACTIONS, {
   'opt-set': async (el) => { const k = el.dataset.k; await gb.invoke('settings:save', { [k]: !el.classList.contains('on') }); },
   'opt-top': () => loadTop(),
+  'opt-def': async (el) => {
+    const on = !el.classList.contains('on'); toast('Réglage de Windows Defender…');
+    const r = await gb.invoke('optim:defender', on); await loadOptim(true);
+    toast(r && r.ok ? (on ? 'Antivirus plus discret' : 'Réglage d’origine remis') : (r && r.error) || 'Impossible', r && r.ok ? 'ok' : 'err');
+  },
   'opt-max': async () => {
     S.optim.busy = 'max'; render();
     let r; try { r = await gb.invoke('optim:max'); } catch (e) { r = { ok: false, error: e.message }; }
