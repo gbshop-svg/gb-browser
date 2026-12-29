@@ -3996,6 +3996,12 @@ const PROFILE_FIELDS = ['name', 'notes', 'tags', 'group', 'status', 'proxy', 'do
 // Fermer un profil qui attend son tour l'enlève aussi de la file.
 const openQueue = new Set();
 const ramPleine = () => os.freemem() / os.totalmem() < 0.08;
+/** RAM presque pleine : on libère et on attend un peu. Vrai s'il y a de nouveau de la place. */
+async function faireDeLaPlace() {
+  await purgeAll().catch(() => {});
+  for (let i = 0; i < 6 && ramPleine(); i++) await sleep(5000);
+  return !ramPleine();
+}
 async function openMany(ids, opts = {}) {
   const todo = ids.filter((id) => !openQueue.has(id)), errors = [];
   todo.forEach((id) => openQueue.add(id));
@@ -4008,9 +4014,7 @@ async function openMany(ids, opts = {}) {
       if (!first) { busyNote('Prochain profil dans 20 s…'); await sleep(20000); if (!openQueue.has(id)) continue; }
       // RAM presque pleine : un profil de plus ferait ramer TOUS les autres. On libère, on attend un peu, puis on s'arrête là.
       if (todo.length > 3 && ramPleine()) {
-        await purgeAll().catch(() => {});
-        for (let i = 0; i < 6 && ramPleine(); i++) await sleep(5000);
-        if (ramPleine()) {
+        if (!(await faireDeLaPlace())) {
           const reste = todo.filter((x) => openQueue.has(x)).length;
           const msg = `RAM presque pleine : ${ouverts} profil(s) lancé(s), ${reste} pas ouvert(s). Ferme-en quelques-uns ou passe à plus de RAM.`;
           log(msg, 'warn'); notify('VPS saturé', msg); errors.push(msg);
@@ -4117,14 +4121,28 @@ async function withPage(p, fn) {
     return await fn(c, pages);
   } finally { c.close(); }
 }
+async function reveiller(c, targetId, sessionId) {
+  const visible = async () => { const v = await c.send('Runtime.evaluate', { expression: 'document.visibilityState', returnByValue: true }, sessionId, 2000).catch(() => null); return !v || !v.result || v.result.value !== 'hidden'; };
+  const attendre = async (ms) => { for (const fin = Date.now() + ms; Date.now() < fin; await sleep(60)) if (await visible()) return true; return false; };
+  if (await visible()) return;
+  await c.send('Page.bringToFront', {}, sessionId, 2000).catch(() => {});
+  if (await attendre(600)) return;
+  // Windows refuse parfois qu'une fenêtre passe devant : la réduire puis la remettre la réveille à coup sûr
+  const w = await c.send('Browser.getWindowForTarget', { targetId }, undefined, 2000).catch(() => null);
+  if (!w || w.windowId == null) return;
+  for (const windowState of ['minimized', 'normal']) { await c.send('Browser.setWindowBounds', { windowId: w.windowId, bounds: { windowState } }, undefined, 2000).catch(() => {}); await sleep(150); }
+  await attendre(1000);
+}
 function screenOf(p) {
   return withPage(p, async (c, pages) => {
     const t = pages.find((x) => VINTED_PAGE.test(x.url)) || pages[0];
     if (!t) return null;
     const { sessionId } = await c.send('Target.attachToTarget', { targetId: t.targetId, flatten: true });
     const shot = () => c.send('Page.captureScreenshot', { format: 'jpeg', quality: 60 }, sessionId, 8000).catch(() => null);
+    // Fenêtre cachée : Chrome ne la dessine plus et la photo n'arrive jamais. On la réveille AVANT, au lieu d'attendre 8 s pour rien.
+    await reveiller(c, t.targetId, sessionId);
     let r = await shot();
-    if (!r) { await c.send('Page.bringToFront', {}, sessionId).catch(() => {}); await sleep(600); r = await shot(); } // onglet caché : il ne se dessine pas
+    if (!r) { await c.send('Page.bringToFront', {}, sessionId).catch(() => {}); await sleep(600); r = await shot(); }
     await c.send('Target.detachFromTarget', { sessionId }).catch(() => {});
     return r && r.data ? { img: r.data, url: (t.url || '').split(/[?#]/)[0].slice(0, 200) } : null;
   });
@@ -4263,6 +4281,13 @@ async function runOrder(c) {
     for (const p of ps) {
       if (!l.includes(p)) { done.push(`${pcode(p)} ${p.banned ? 'banni : pas ouvert' : 'déjà ouvert'}`); continue; }
       if (!first && openQueue.has(p.id)) await sleep(20000);
+      if (l.length > 3 && openQueue.has(p.id) && ramPleine() && !(await faireDeLaPlace())) { // même garde-fou que « Lancer les actifs »
+        const reste = l.filter((x) => openQueue.has(x.id));
+        reste.forEach((x) => openQueue.delete(x.id)); ok = false;
+        done.push(`RAM presque pleine, pas ouverts : ${reste.map(pcode).join(' ')}`);
+        notify('VPS saturé', `RAM presque pleine : ${reste.length} profil(s) pas ouvert(s). Ferme-en quelques-uns ou passe à plus de RAM.`);
+        break;
+      }
       if (!openQueue.delete(p.id)) { done.push(`${pcode(p)} annulé`); continue; } // fermé entre-temps
       first = false;
       const r = await openProfile(p.id, p.sourcing ? { url: 'https://fr.shein.com/' } : {}).catch((e) => ({ ok: false, error: e.message }));
@@ -5075,7 +5100,7 @@ app.whenReady().then(() => {
   setTimeout(() => syncGbExtension().catch(() => {}), 90e3);
   setInterval(() => syncGbExtension().catch(() => {}), 30 * 60e3); // nouvelle version sur le site → installée en 30 min max
   let lastTick = 0;
-  setInterval(() => { const now = Date.now(); if (now - lastTick < (now - gesteAt < 120e3 ? 2900 : 14900)) return; lastTick = now; gbCommandsTick().catch(() => {}); }, 3e3); // ordres du site : bot GB, dashboard, connecteur Claude
+  setInterval(() => { const now = Date.now(); if (now - lastTick < (now - gesteAt < 120e3 ? 1400 : 4900)) return; lastTick = now; gbCommandsTick().catch(() => {}); }, 1500); // ordres du site : bot GB, dashboard, connecteur Claude
   setTimeout(() => dotbAutoUpdate().catch(() => {}), 2 * 60e3); setInterval(() => dotbAutoUpdate().catch(() => {}), 30 * 60e3); // 2.9.52 : mise à jour auto de DotB
   // Nouvelles fenêtres ouvertes dans un profil : on leur remet l'icône Vinted
   setInterval(() => { for (const id of openSet) applyTaskbarIcon(id).catch(() => {}); }, 30000);
