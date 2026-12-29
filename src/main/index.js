@@ -3392,7 +3392,7 @@ async function ensureDotb(force = false) {
   broadcast();
   try {
     const buf = await downloadBuffer(exts.crxUrl(DOTB_EXT_ID));
-    if (existing) fs.rmSync(existing.path, { recursive: true, force: true });
+    // l'ancienne version n'est remplacée qu'une fois la nouvelle décompressée (voir installFromBuffer)
     const rec = await installExtension(buf, existing ? { existing } : { source: 'webstore', webstoreId: DOTB_EXT_ID });
     rec.core = 'dotb';
     rec.enabled = existing ? existing.enabled : true;

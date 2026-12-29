@@ -6,7 +6,7 @@ fs.writeFileSync(path.join(ud, 'GBBrowser/store.json'), JSON.stringify({ profile
 const c = spawn(path.join(__dirname, '../dist/win-unpacked/GB Browser.exe'), ['--user-data-dir=' + ud], { stdio: 'ignore' });
 setTimeout(() => {
   const f = path.join(ud, 'gb-debug.log'), log = fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : ''; console.log(log);
-  const ok = c.exitCode === null && /démarré \(Electron 45/.test(log) && !/ERREUR|Interface plantée|Promesse rejet|Erreur preload/.test(log);
+  const ok = c.exitCode === null && /démarré \(Electron 45/.test(log) && /DotB installée/.test(log) && !/ERREUR|Interface plantée|Promesse rejet|Erreur preload/.test(log);
   try { execFileSync('taskkill', ['/PID', String(c.pid), '/T', '/F']); } catch {}
   console.log(ok ? 'INSTALLE OK' : 'ECHEC'); process.exit(ok ? 0 : 1);
 }, 25000);
