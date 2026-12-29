@@ -1,4 +1,4 @@
-/* GB Browser — courbes des dernières 24 h (page Optimisation et salon Discord) */
+/* GB Browser — courbes des dernières 24 h (page Optimisation) */
 'use strict';
 const H = { w: 1080, left: 46, right: 14, top: 28, ph: 92, gap: 34, bottom: 24, step: 300e3, day: 24 * 3600e3 };
 const HIST_ROWS = [{ k: 'cpu', label: 'Processeur', unit: ' %', max: 100 }, { k: 'ram', label: 'RAM', unit: ' %', max: 100 }, { k: 'open', label: 'Profils ouverts', unit: '' }];
@@ -65,14 +65,3 @@ document.addEventListener('mousemove', (e) => {
   Object.assign(tip.style, { left: `${px + 12 + 170 > innerWidth ? px - 170 : px + 12}px`, top: `${e.clientY + 12}px` });
 });
 document.addEventListener('scroll', histHide, true);
-
-// Image PNG pour Discord (fond clair, comme un document)
-async function histPng(data) {
-  if (!data || data.length < 2) return null;
-  const img = new Image(), pad = 20, k = 1.5;
-  img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(histSvg(data).replace('<svg ', `<svg width="${H.w}" height="${H_HEIGHT}" `));
-  await img.decode();
-  const c = document.createElement('canvas'); c.width = (H.w + pad * 2) * k; c.height = (H_HEIGHT + pad * 2) * k;
-  const g = c.getContext('2d'); g.scale(k, k); g.fillStyle = '#ffffff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(img, pad, pad, H.w, H_HEIGHT);
-  return c.toDataURL('image/png');
-}

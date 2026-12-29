@@ -18,8 +18,7 @@ const { Guardian } = require('./guardian');
 const dotbauto = require('./dotbauto');
 const winicon = require('./winicon');
 const optimize = require('./optimize');
-const { Discord, LoadWatch, validUrl: validHook, DEFAULT_CATS } = require('./discord');
-const { Bot } = require('./bot');
+const { Discord, LoadWatch, validUrl: validHook, DEFAULT_CATS, catOf } = require('./discord');
 const { History } = require('./history');
 
 app.disableHardwareAcceleration();
@@ -215,7 +214,7 @@ function send(ch, data) {
 
 function publicState({ withLogs = true } = {}) {
   const b = browsers.detect(store.settings.browserPath);
-  const { dotbToken, gbKey, discordHook, botToken, botCfg, ...settings } = store.settings;
+  const { dotbToken, gbKey, discordHook, ...settings } = store.settings;
   return {
     profiles: store.profiles.map((p) => {
       const px = proxy.parseProxy(p.proxy);
@@ -245,7 +244,7 @@ function publicState({ withLogs = true } = {}) {
     dotbInstalling,
     dotbActivity: store.dotbActivity || {},
     dotbOverview: store.dotbOverview || null,
-    settings: { ...settings, hasDotbToken: !!dotbToken, hasGbKey: !!gbKey, hasDiscord: !!discordHook, bot: botPublic(), discordCats: { ...DEFAULT_CATS, ...(settings.discordCats || {}) }, gbLink: gbLinkState, systemDark: nativeTheme.shouldUseDarkColors },
+    settings: { ...settings, hasDotbToken: !!dotbToken, hasGbKey: !!gbKey, hasDiscord: !!discordHook, discordCats: { ...DEFAULT_CATS, ...(settings.discordCats || {}) }, gbLink: gbLinkState, systemDark: nativeTheme.shouldUseDarkColors },
     browser: b,
     relays: [...running.values()].filter((r) => r.relay).length,
     ...(withLogs ? { logs } : {}), // les lignes du journal arrivent déjà une par une (gb:log)
@@ -341,7 +340,7 @@ async function poll() {
         onProfileGone(p.id).catch(() => {});
       }
     }));
-    if (changed) broadcast();
+    if (changed) { broadcast(); gbPushSoon(); }
   } finally { polling = false; }
 }
 
@@ -567,7 +566,7 @@ function discordUrl() {
 const discord = new Discord({ getUrl: discordUrl, getCats: () => store.settings.discordCats, machine: os.hostname(), log: (m, l) => log(m, l) });
 
 function notify(title, body) {
-  try { discord.alert(title, body); } catch {}
+  try { alertOut(title, body); } catch {}
   if (store.settings.notify === false) return;
   try {
     if (!Notification.isSupported()) return;
@@ -1939,6 +1938,7 @@ async function gbCommandsTick() {
         await fetch(`${base}/api/gb/commands`, { method: 'POST', headers, body: JSON.stringify({ id: c.id, ok: true, result: JSON.stringify(out) }) }).catch(() => {});
         continue;
       }
+      if (c.action === 'ouvrir' || c.action === 'fermer') { runOrder(c).catch((e) => log(`Ordre du site : ${e.message}`, 'warn')); continue; }
       const ps = resolveProfiles(c.profils);
       const done = [];
       log(`Ordre du site : ${c.action} ${ps.map(pcode).join(', ') || '(aucun profil reconnu)'}`, 'info');
@@ -2515,7 +2515,7 @@ function gbAccountsPayload() {
     const bridge = p.dotbAccountId ? bridgeState.get(p.dotbAccountId) ?? bridgeState.get(String(p.dotbAccountId)) : undefined;
     return {
       id: p.id, name: `${pcode(p)} ${p.name}`.trim(), num: p.num,
-      running: openSet.has(p.id),
+      running: openSet.has(p.id), groupe: p.group || null, banni: !!p.banned,
       vinted: p.vinted ? (p.vinted.logged === true ? 'oui' : p.vinted.logged === false ? 'non' : '?') : '?',
       vintedLogin: (p.vinted && p.vinted.login) || null,
       dotb: bridge === undefined ? null : !!bridge, dotbAuto: !!p.dotbAuto,
@@ -2536,6 +2536,7 @@ function gbAccountsPayload() {
 async function gbPush(manual = false) {
   const key = store.settings.gbKey, base = (store.settings.gbUrl || '').replace(/\/+$/, '');
   if (!key || !base) return { ok: false, error: 'Clé ou adresse manquante' };
+  lastPush = Date.now();
   try {
     const mem = os.totalmem(), free = os.freemem();
     const res = await fetch(`${base}/api/gb/accounts`, {
@@ -2546,6 +2547,7 @@ async function gbPush(manual = false) {
         machine: os.hostname().slice(0, 40),
         ram: { used: Math.round((mem - free) / 1048576), total: Math.round(mem / 1048576) },
         accounts: gbAccountsPayload(),
+        etat: siteEtat(),
         // 2.9.91 : confirme au SaaS les recours que GB Browser a traités (dedup côté site)
         recoursTriggered: recoursTriggeredPayload(),
       }),
@@ -3794,63 +3796,67 @@ function trayMenu() {
 const history = new History(path.join(DATA_DIR, 'history.json'));
 process.on('exit', () => history.save());
 let lastLoad = { cpu: 0, ram: 0 };
-async function historyPng() {
-  if (!mainWindow || mainWindow.isDestroyed()) return null;
-  const url = await mainWindow.webContents.executeJavaScript(`histPng(${JSON.stringify(history.series())})`);
-  return url ? Buffer.from(url.split(',')[1], 'base64') : null;
+
+// ── Lien avec le bot GB (site GB SHOP) : le site affiche l'état du VPS et dépose les ordres, GB Browser les relève ──
+const SITE_ALERTS = ['crash', 'proxy', 'machine']; // le reste (ventes, comptes déconnectés, DotB) : le site prévient déjà lui-même
+const siteBase = () => (store.settings.gbUrl || '').replace(/\/+$/, '');
+/** Envoie une alerte par le bot GB. false = pas parti (site pas à jour, injoignable…). */
+async function siteAlert(type, titre, texte) {
+  try {
+    const r = await fetch(`${siteBase()}/api/gb/alert`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${store.settings.gbKey}` },
+      body: JSON.stringify({ type, titre, texte: String(texte || ''), machine: os.hostname().slice(0, 40) }), signal: AbortSignal.timeout(15000) });
+    return r.ok || r.status === 429;
+  } catch { return false; }
 }
-const botActions = {
-  suggest(kind, q, sub) {
-    const n = (s) => String(s).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase(), can = sub === 'fermer' ? canClose : canOpen;
-    if (kind === 'groupe') return groupList().filter((g) => n(g).includes(n(q))).map((g) => ({ name: `${g} (${inGroup(g).filter((p) => openSet.has(p.id)).length}/${inGroup(g).length} ouverts)`.slice(0, 100), value: g }));
-    return store.profiles.filter((p) => can(p) && n(`${pcode(p)} ${p.num} ${p.name}`).includes(n(q))).map((p) => ({ name: `${pcode(p)} ${p.name}`.slice(0, 100), value: p.id }));
-  },
-  pick({ groupe, profil }) {
-    if (groupe) return { list: inGroup(groupe), label: `le groupe ${groupe}` };
-    const p = findProfile(profil) || store.profiles.find((x) => pcode(x).toLowerCase() === profil.toLowerCase() || String(x.num) === profil);
-    return { list: p ? [p] : [], label: p ? `${pcode(p)} ${p.name}` : '' };
-  },
-  ouvrir(o) {
-    const { list, label } = this.pick(o);
-    if (!list.length) return 'Introuvable. Choisis dans la liste proposée.';
-    const ids = list.filter(canOpen).map((p) => p.id);
-    if (!ids.length) return list.every((p) => p.banned) ? 'Profil banni : je ne l’ouvre pas.' : `Déjà ouvert : ${label}.`;
-    openMany(ids).then((r) => { if (r.errors.length) notify('Ouverture incomplète', [...new Set(r.errors)].join('\n')); }).catch(() => {});
-    return ids.length > 1 ? `J’ouvre ${label} : ${ids.length} profils, un toutes les 20 s.` : `J’ouvre ${label}.`;
-  },
-  fermer(o) {
-    const { list, label } = this.pick(o);
-    if (!list.length) return 'Introuvable. Choisis dans la liste proposée.';
-    const ids = list.filter(canClose).map((p) => p.id);
-    if (!ids.length) return `Déjà fermé : ${label}.`;
-    closeMany(ids).catch(() => {});
-    return `Je ferme ${label} (${ids.length} profil${ids.length > 1 ? 's' : ''}).`;
-  },
-  embed() {
-    const go = (b) => (b / 1073741824).toFixed(1).replace('.', ',');
-    const hot = lastLoad.cpu >= 90 || lastLoad.ram >= 92, groups = groupList();
-    const fields = [
-      { name: 'Processeur', value: `${lastLoad.cpu} %`, inline: true },
-      { name: 'RAM', value: `${lastLoad.ram} % (${go(os.freemem())} Go libres)`, inline: true },
-      { name: 'Profils ouverts', value: `${openSet.size} sur ${store.profiles.length}${openQueue.size ? `, ${openQueue.size} en attente` : ''}`, inline: true }];
-    if (groups.length) fields.push({ name: 'Groupes', value: groups.map((g) => `${g} : ${inGroup(g).filter((p) => openSet.has(p.id)).length}/${inGroup(g).length}`).join('\n').slice(0, 1000) });
-    return { title: hot ? '⚠️ VPS saturé' : 'GB Browser', color: hot ? 0xf97316 : 0x22c55e, fields, footer: { text: os.hostname() }, timestamp: new Date().toISOString() };
-  },
-  chart: () => historyPng(),
-};
-const bot = new Bot({
-  cfg: () => (store.settings.botCfg = store.settings.botCfg || {}), saveCfg: () => save(), act: botActions,
-  log: (m, l) => log(m, l), onChange: () => broadcast(),
-});
-function botPublic() {
-  const c = store.settings.botCfg || {};
-  return { has: !!store.settings.botToken, ...bot.status, guildId: c.guildId || null, owners: (c.owners || []).map((o) => ({ id: o.id, name: o.name })), live: !!c.live,
-    code: bot.code && bot.code.until > Date.now() ? bot.code.v : null };
+const alertSeen = new Map();
+function alertOut(title, body) {
+  const cat = catOf(title), on = { ...DEFAULT_CATS, ...(store.settings.discordCats || {}) }[cat];
+  if (!on) return;
+  if (!store.settings.gbKey || !siteBase() || !SITE_ALERTS.includes(cat)) { discord.alert(title, body); return; }
+  const k = `${title}|${body}`, now = Date.now();
+  for (const [x, t] of alertSeen) if (now - t > 600e3) alertSeen.delete(x);
+  if (alertSeen.has(k)) return;
+  alertSeen.set(k, now);
+  siteAlert(cat, title, body).then((ok) => { if (!ok) discord.alert(title, body); });
 }
-function botStart() {
-  if (!store.settings.botToken) return;
-  let t = ''; try { t = safeStorage.decryptString(Buffer.from(store.settings.botToken, 'base64')); } catch {}
-  if (t) bot.start(t); else bot.set('error', { error: 'Token illisible sur ce PC : colle-le à nouveau.' });
+/** État du VPS pour le site : processeur, groupes, courbes 24 h. */
+function siteEtat() {
+  return { cpu: lastLoad.cpu, coeurs: os.cpus().length, ouverts: openSet.size, total: store.profiles.filter((p) => !p.archived).length, attente: openQueue.size,
+    groupes: groupList().map((nom) => { const l = inGroup(nom); return { nom, ouverts: l.filter((p) => openSet.has(p.id)).length, total: l.length }; }),
+    histo: history.series().map((h) => [Math.round(h.t / 60e3), h.cpu, h.ram, h.open]) };
+}
+// Un profil vient de s'ouvrir ou de se fermer : le site est prévenu vite, mais au plus toutes les 20 s
+let pushSoon = null, lastPush = 0;
+function gbPushSoon() {
+  if (pushSoon || !store.settings.gbKey) return;
+  pushSoon = setTimeout(() => { pushSoon = null; gbPush().catch(() => {}); }, Math.max(2000, lastPush + 20000 - Date.now()));
+}
+/** Ordre « ouvrir » / « fermer » du site : ne bloque pas les ordres suivants (on peut fermer pendant une longue ouverture). */
+async function runOrder(c) {
+  const ps = resolveProfiles(c.profils), ids = ps.map((p) => p.id), done = [];
+  let ok = true;
+  if (!ps.length) { ok = false; done.push('aucun profil reconnu'); }
+  else if (c.action === 'fermer') {
+    const l = ps.filter(canClose);
+    await closeMany(l.map((p) => p.id));
+    for (const p of ps) done.push(`${pcode(p)} ${l.includes(p) ? 'fermé' : 'déjà fermé'}`);
+  } else {
+    const l = ps.filter(canOpen);
+    for (const p of l) openQueue.add(p.id); // toute la file est visible tout de suite sur le site
+    gbPushSoon();
+    let first = true;
+    for (const p of ps) {
+      if (!l.includes(p)) { done.push(`${pcode(p)} ${p.banned ? 'banni : pas ouvert' : 'déjà ouvert'}`); continue; }
+      if (!first && openQueue.has(p.id)) await sleep(20000);
+      if (!openQueue.delete(p.id)) { done.push(`${pcode(p)} annulé`); continue; } // fermé entre-temps
+      first = false;
+      const r = await openProfile(p.id, p.sourcing ? { url: 'https://fr.shein.com/' } : {}).catch((e) => ({ ok: false, error: e.message }));
+      if (!r.ok) { ok = false; done.push(`${pcode(p)} : ${r.error}`); } else done.push(`${pcode(p)} ouvert`);
+    }
+  }
+  log(`Ordre du site : ${c.action} → ${done.join(', ')}`, ok ? 'success' : 'warn');
+  await fetch(`${siteBase()}/api/gb/commands`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${store.settings.gbKey}` }, body: JSON.stringify({ id: c.id, ok, result: done.join(', ').slice(0, 500) }), signal: AbortSignal.timeout(15000) }).catch(() => {});
+  gbPushSoon();
 }
 
 function setupIPC() {
@@ -3900,7 +3906,7 @@ function setupIPC() {
   handle('profile:setGroup', (ids, name) => {
     const g = String(name || '').trim().slice(0, 40);
     for (const id of ids || []) { const p = findProfile(id); if (p) p.group = g; }
-    save(); broadcast();
+    save(); broadcast(); gbPushSoon();
     return true;
   });
   handle('profile:setStatus', (ids, status) => {
@@ -4468,25 +4474,6 @@ function setupIPC() {
   // Historique 24 h
   handle('optim:history', () => history.series());
 
-  // Bot Discord
-  handle('bot:save', async (raw) => {
-    const t = String(raw || '').trim().replace(/^Bot\s+/i, '');
-    if (!/^[\w-]{20,}\.[\w-]{4,}\.[\w-]{20,}$/.test(t)) return { ok: false, error: 'Ce n’est pas un token de bot Discord' };
-    if (!safeStorage.isEncryptionAvailable()) return { ok: false, error: 'Le chiffrement du système est indisponible : token non enregistré' };
-    store.settings.botToken = safeStorage.encryptString(t).toString('base64');
-    store.settings.botCfg = {}; bot.code = null;
-    save(); botStart(); broadcast();
-    return { ok: true };
-  });
-  handle('bot:remove', () => { bot.stop(); bot.code = null; delete store.settings.botToken; delete store.settings.botCfg; save(); broadcast(); return true; });
-  handle('bot:guild', (id) => {
-    if (!(bot.status.guilds || []).some((g) => g.id === id)) return false;
-    store.settings.botCfg = { guildId: id }; bot.code = null; save(); botStart(); return true;
-  });
-  handle('bot:code', () => { const v = bot.newCode(); broadcast(); return v; });
-  handle('bot:unlink', (id) => { const c = store.settings.botCfg || {}; c.owners = (c.owners || []).filter((o) => o.id !== id); save(); broadcast(); return true; });
-  handle('bot:retry', () => { botStart(); return true; });
-
   // Alertes Discord
   handle('discord:save', async (raw) => {
     const url = String(raw || '').trim();
@@ -4623,7 +4610,7 @@ app.whenReady().then(() => {
   setInterval(() => raiseTick().catch(() => {}), 10 * 60e3);
   setTimeout(() => syncGbExtension().catch(() => {}), 90e3);
   setInterval(() => syncGbExtension().catch(() => {}), 30 * 60e3); // nouvelle version sur le site → installée en 30 min max
-  setInterval(() => gbCommandsTick().catch(() => {}), 60e3); // ordres du connecteur Claude
+  setInterval(() => gbCommandsTick().catch(() => {}), 15e3); // ordres du site : bot GB, dashboard, connecteur Claude
   setTimeout(() => dotbAutoUpdate().catch(() => {}), 2 * 60e3); setInterval(() => dotbAutoUpdate().catch(() => {}), 30 * 60e3); // 2.9.52 : mise à jour auto de DotB
   // Nouvelles fenêtres ouvertes dans un profil : on leur remet l'icône Vinted
   setInterval(() => { for (const id of openSet) applyTaskbarIcon(id).catch(() => {}); }, 30000);
@@ -4633,7 +4620,7 @@ app.whenReady().then(() => {
   // VPS saturé pendant 5 min → alerte
   { const cpu = optimize.cpuMeter(), watch = new LoadWatch(notify); cpu();
     const ramPct = () => Math.round(100 * (1 - os.freemem() / os.totalmem()));
-    setTimeout(() => { lastLoad = { cpu: optimize.cpuPercent(), ram: ramPct() }; botStart(); }, 5000);
+    setTimeout(() => { lastLoad = { cpu: optimize.cpuPercent(), ram: ramPct() }; }, 5000);
     setInterval(() => { lastLoad = { cpu: cpu(), ram: ramPct() }; watch.sample(lastLoad.cpu, lastLoad.ram); history.add(lastLoad.cpu, lastLoad.ram, openSet.size); }, 60e3); }
   setupUpdater();
   applyAutoStart();

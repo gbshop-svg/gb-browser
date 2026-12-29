@@ -1104,7 +1104,6 @@ function pageSettings() {
         </div>
 
         ${discordCard(s)}
-        ${botCard(s.bot || {})}
 
         <div class="card">
           <div class="card-head"><div class="hi">${ic('download')}</div>
@@ -1189,30 +1188,17 @@ function groupMenu(anchor, ids) {
   openMenu(anchor, [{ header: `${ids.length} profil(s)` }, ...groupNames().map((g) => ({ label: g, icon: 'folder', run: () => set(g) })),
     '-', { label: 'Nouveau groupe…', icon: 'plus', run: () => groupModal('Nouveau groupe', '', set) }, { label: 'Retirer du groupe', run: () => set('') }]);
 }
-// ── Carte Bot Discord (Paramètres) ───────────────────
-function botCard(b) {
-  const st = { on: ['green', 'en ligne'], connecting: ['', 'connexion…'], retry: ['orange', 'reconnexion…'], error: ['red', 'erreur'], choose: ['orange', 'choisis un serveur'], noguild: ['orange', 'à inviter'] }[b.state];
-  const row = (t, d, r) => `<div class="setrow"><div class="st"><b>${t}</b><span>${d}</span></div>${r}</div>`;
-  const cmd = b.command || 'gb';
-  return `<div class="card">
-    <div class="card-head"><div class="hi" style="color:#5865f2;background:rgba(88,101,242,.14)">${ic('bolt')}</div>
-      <div><h3>Bot Discord ${b.has && st ? `<span class="pill ${st[0]}"><span class="pd"></span>${st[1]}</span>` : ''}</h3><div class="hs">Ouvre et ferme tes profils depuis Discord, et suis le VPS dans un salon.</div></div></div>
-    <div class="card-body"><div class="field"><label>Token du bot</label>
-      <div class="input-row"><input class="input mono" type="password" id="set-bot" placeholder="${b.has ? 'Token enregistré. Colle-en un autre pour le remplacer' : 'Colle le token ici'}"><button class="btn primary" data-act="bot-save">${ic('check')}Connecter</button></div>
-      <div class="hint">Sur discord.com/developers : ton application › Bot › Reset Token. Un nouveau token coupe l’ancien partout où il sert. Connecte le bot sur un seul PC, le VPS. Ne partage jamais ce token.</div></div>
-      ${b.error ? `<div class="hint" style="color:var(--red)">${esc(b.error)}</div>` : ''}</div>
-    ${b.has ? `
-      ${b.invite && b.state !== 'on' ? row('Inviter le bot sur ton serveur', 'Ouvre Discord, choisis ton serveur, puis reviens ici.', `<button class="btn sm" data-ext="${esc(b.invite)}">Inviter</button><button class="btn sm" data-act="bot-retry">Réessayer</button>`) : ''}
-      ${b.guilds && b.guilds.length > 1 ? row('Serveur', 'GB n’obéit que sur ce serveur.', `<div class="seg" style="flex-wrap:wrap">${b.guilds.map((g) => `<span class="${g.id === b.guildId ? 'active' : ''}" data-act="bot-guild" data-g="${esc(g.id)}">${esc(g.name)}</span>`).join('')}</div>`) : ''}
-      ${b.state === 'on' ? row('Autoriser ton compte', b.code ? `Écris sur Discord, dans les 10 min : <b class="mono" style="display:inline">/${cmd} lier ${b.code}</b>` : 'Personne d’autre ne peut piloter GB. Réservé aux admins du serveur.', `<button class="btn sm" data-act="bot-code">${b.code ? 'Nouveau code' : 'Créer un code'}</button>`) : ''}
-      ${(b.owners || []).map((o) => row(esc(o.name), 'Peut ouvrir et fermer les profils.', `<button class="btn sm danger" data-act="bot-unlink" data-id="${esc(o.id)}">Retirer</button>`)).join('')}
-      ${b.state === 'on' && (b.owners || []).length ? row('Suivi dans un salon', b.live ? 'Actif, mis à jour toutes les 5 min.' : `Dans le salon de ton choix, écris <b class="mono" style="display:inline">/${cmd} salon</b>`, b.live ? '<span class="pill green">Activé</span>' : '') : ''}
-      <div class="card-foot"><button class="btn" data-act="bot-remove">Déconnecter le bot</button></div>` : ''}
-  </div>`;
-}
 // ── Carte Discord (Paramètres) ───────────────────────
 const DISCORD_CATS = [['crash', 'Profil planté ou relancé'], ['proxy', 'Proxy hors ligne, problème d’IP'], ['account', 'Compte déconnecté, restreint ou banni'], ['dotb', 'Problème DotB'], ['order', 'Nouvelle commande'], ['machine', 'VPS saturé plus de 5 min'], ['info', 'Le reste : contrôle du matin, mise à jour prête…']];
 function discordCard(s) {
+  // Relié au site : tout passe par le bot GB, rien à régler ici
+  if (s.hasGbKey) return `<div class="card">
+    <div class="card-head"><div class="hi" style="color:#5865f2;background:rgba(88,101,242,.14)">${ic('bolt')}</div>
+      <div><h3>Bot GB sur Discord</h3><div class="hs">Passe par ton site, avec le bot que tu as déjà.</div></div></div>
+    <div class="setrow"><div class="st"><b>Commandes</b><span><b class="mono" style="display:inline">/vps</b> l’état et les courbes, <b class="mono" style="display:inline">/ouvrir</b> et <b class="mono" style="display:inline">/fermer</b> un groupe ou un profil. Écris <b class="mono" style="display:inline">/organiser</b> une fois pour créer le salon VPS.</span></div></div>
+    ${DISCORD_CATS.filter(([k]) => ['crash', 'proxy', 'machine'].includes(k)).map(([k, l]) => `<div class="setrow"><div class="st"><b>${l}</b><span>Dans le salon Alertes.</span></div><div class="toggle ${s.discordCats[k] ? 'on' : ''}" data-act="discord-cat" data-k="${k}"></div></div>`).join('')}
+    ${s.hasDiscord ? '<div class="card-foot"><button class="btn" data-act="discord-remove">Retirer l’ancien lien Discord</button></div>' : ''}
+  </div>`;
   return `<div class="card">
     <div class="card-head"><div class="hi" style="color:#5865f2;background:rgba(88,101,242,.14)">${ic('pulse')}</div>
       <div><h3>Alertes Discord ${s.hasDiscord ? '<span class="pill green"><span class="pd"></span>connecté</span>' : ''}</h3><div class="hs">Reçois les problèmes sur ton téléphone, dans le salon de ton choix.</div></div></div>
@@ -1739,18 +1725,6 @@ const ACTIONS = {
     if (confirm(`Fermer les ${ids.length} profil(s) ouverts du groupe « ${S.group} » ?`)) gb.invoke('profile:close', ids);
   },
   'group-rename': () => { const old = S.group; groupModal('Renommer le groupe', old, (name) => { const ids = S.data.profiles.filter((p) => p.group === old).map((p) => p.id); S.group = name; return gb.invoke('profile:setGroup', ids, name); }); },
-  'bot-save': async () => {
-    const v = $('#set-bot').value.trim();
-    if (!v) return toast('Colle le token du bot', 'err');
-    const r = await gb.invoke('bot:save', v);
-    if (!r.ok) return toast(r.error, 'err');
-    delete S.drafts['set-bot']; render(); toast('Connexion du bot…');
-  },
-  'bot-retry': () => gb.invoke('bot:retry'),
-  'bot-guild': (el) => { if (el.dataset.g !== (S.data.settings.bot || {}).guildId) gb.invoke('bot:guild', el.dataset.g); },
-  'bot-code': () => gb.invoke('bot:code'),
-  'bot-unlink': (el) => gb.invoke('bot:unlink', el.dataset.id),
-  'bot-remove': async () => { if (confirm('Déconnecter le bot de GB Browser ?')) await gb.invoke('bot:remove'); },
   'discord-save': async (el) => {
     const v = $('#set-discord').value.trim();
     if (!v) return toast('Colle le lien du webhook', 'err');
