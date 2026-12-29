@@ -93,14 +93,7 @@ const DEFAULT_SETTINGS = {
   // 2.9.90 : page de contestation Vinted + modèle de recours modifiable par l'utilisateur dans Paramètres.
   // Chaque compte n'a droit qu'à UN SEUL recours : flow semi-auto = GB Browser pré-remplit, l'utilisateur relit et envoie.
   recoursUrl: 'https://www.vinted.fr/inbox',
-  recoursTemplate:
-    'Bonjour,\n\n' +
-    'Je conteste la suspension définitive de mon compte.\n\n' +
-    "Je n'ai jamais effectué d'activité frauduleuse sur votre plateforme. Je vends uniquement " +
-    'des articles de seconde main (vêtements neufs ou peu portés) que je possède personnellement ' +
-    "ou que j'acquiers légalement en vide-grenier, braderies et chez des particuliers.\n\n" +
-    "Je vous demande de reconsidérer cette décision et de me permettre l'accès à mon compte.\n\n" +
-    'Cordialement.',
+  recoursTemplate: '', // vide = texte neutre écrit pour chaque compte (texteRecours) ; sinon le texte écrit dans Paramètres
 };
 
 function newProfileObj(num, data = {}, dir) {
@@ -741,6 +734,7 @@ async function findBlockingConvUrl(id) {
 async function runRecoursFlow(id) {
   const p = findProfile(id);
   if (!p) throw new Error('Profil introuvable');
+  setTimeout(() => guetterRecours(id).catch(() => {}), 20000);
   // 1) Ouvre le profil si fermé — démarre sur /inbox par défaut (on y cherchera la conv si besoin)
   if (!(await portAlive(portOf(p)))) {
     const openUrl = p.currentRecoursUrl || 'https://www.vinted.fr/inbox';
@@ -777,6 +771,33 @@ async function runRecoursFlow(id) {
   await prefillRecours(id).catch((e) => log(`${pcode(p)} : pré-remplissage impossible (${e.message}) — rédige à la main`, 'warn'));
 }
 
+/** Texte neutre : le blocage, sa date, et ce que Vinted doit expliquer. N'affirme rien sur les articles ni sur les outils utilisés. */
+function texteRecours(p) {
+  // l'ancien modèle parlait de vide-greniers et de seconde main : jamais réutilisé, même enregistré
+  const perso = String(store.settings.recoursTemplate || '').trim();
+  if (perso && !/vide-grenier, braderies et chez des particuliers/.test(perso)) return perso;
+  const compte = (p.vinted && p.vinted.login) || p.name, d = p.banDate && !Number.isNaN(Date.parse(p.banDate)) && p.banSource === 'saas' ? new Date(p.banDate).toLocaleDateString('fr-FR', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'Europe/Paris' }) : '';
+  const motif = p.banSource === 'saas' && p.banReason ? ` Le motif indiqué est : « ${p.banReason} ».` : '';
+  return ['Bonjour,', `Je conteste le blocage définitif de mon compte ${compte}${d ? `, notifié le ${d}` : ''}.${motif}`,
+    'Je vous demande de m’indiquer les annonces et les faits précis retenus, ainsi que la règle appliquée, comme le prévoit l’article 17 du règlement européen sur les services numériques (UE 2022/2065).',
+    'Je vous demande aussi que cette décision soit réexaminée par une personne, comme le prévoit l’article 20, et que mon compte soit rétabli si rien ne justifie son blocage.', 'Merci pour votre réponse.'].join('\n\n');
+}
+const PAGE_RECOURS = /vinted\.[a-z.]+\/dsa\/notice_appeal/i;
+/** L'utilisateur clique lui-même « Faire appel » : dès que le formulaire s'ouvre (10 min max), le texte s'y met. */
+const guetRecours = new Set();
+async function guetterRecours(id) {
+  if (guetRecours.has(id)) return;
+  guetRecours.add(id);
+  try {
+    for (const fin = Date.now() + 600e3; Date.now() < fin; await sleep(3000)) {
+      const p = findProfile(id);
+      if (!p || p.recoursStatus === 'sent' || !(await portAlive(portOf(p)))) return;
+      const ici = await withPage(p, async (_, pages) => pages.some((x) => PAGE_RECOURS.test(x.url))).catch(() => false);
+      if (ici) { await sleep(1500); const v = await prefillRecours(id).catch(() => null); if (v && (v.filled || v.deja)) return; }
+    }
+  } finally { guetRecours.delete(id); }
+}
+
 // 2.9.90/91 : pré-remplissage du formulaire « Faire appel » de Vinted.
 // Priorité au texte custom poussé par le SaaS (currentRecoursText, personnalisé par compte) sur le template global.
 // Si on est sur une conv Vinted (/inbox/{uuid}) et que le bouton « Faire appel » n'a pas encore été cliqué,
@@ -786,7 +807,7 @@ async function prefillRecours(id) {
   const p = findProfile(id);
   if (!p || !(await portAlive(portOf(p)))) throw new Error('Profil fermé');
   // Priorité : texte poussé par le SaaS pour ce compte, sinon motif → mapping, sinon template global.
-  const text = (p.currentRecoursText || store.settings.recoursTemplate || '').trim();
+  const text = (p.currentRecoursText || texteRecours(p)).trim();
   if (!text) throw new Error('Pas de texte de recours disponible (SaaS ou Paramètres)');
   const motif = p.currentRecoursMotif || null; // 'contrefacon', 'automatisation', 'article', 'autre', ou null
   const c = await CDP.forPort(portOf(p));
@@ -795,7 +816,7 @@ async function prefillRecours(id) {
     const pages = targetInfos.filter((t) => t.type === 'page' && /vinted\./i.test(t.url || ''));
     if (!pages.length) throw new Error('Aucun onglet Vinted ouvert');
     // Préfère une conv /inbox/{uuid} si plusieurs onglets Vinted ouverts
-    const target = pages.find((t) => /\/inbox\//.test(t.url || '')) || pages[0];
+    const target = pages.find((t) => PAGE_RECOURS.test(t.url || '')) || pages.find((t) => /\/inbox\//.test(t.url || '')) || pages[0];
     const { sessionId } = await c.send('Target.attachToTarget', { targetId: target.targetId, flatten: true });
     // Script :
     //  1) essaie d'ouvrir le formulaire via un bouton « Faire appel » / « Make an appeal » / « Contester » si présent
@@ -814,13 +835,14 @@ async function prefillRecours(id) {
         };
         // 1) Bouton « Faire appel »
         let appealClicked = false;
+        const surFormulaire = /\\/dsa\\/notice_appeal/i.test(location.pathname); // déjà sur le formulaire : AUCUN clic, un bouton « Contester » l'enverrait
         const appealRe = /faire\\s*appel|make\\s*an?\\s*appeal|contester|appeal|dispute|einspruch/i;
         const clickables = [...document.querySelectorAll('button, a, [role="button"]')].filter(isVisible);
-        const appealBtn = clickables.find((b) => appealRe.test((b.textContent || '').trim()));
+        const appealBtn = !surFormulaire && !clickables.some((b) => b.type === 'submit' && appealRe.test(b.textContent || '')) && clickables.find((b) => appealRe.test((b.textContent || '').trim()));
         if (appealBtn) { appealBtn.click(); appealClicked = true; await sleep(1500); }
         // 2) Motif — tente de matcher un bouton/radio par son libellé
         let motifSet = false;
-        if (wantedMotif) {
+        if (wantedMotif && !surFormulaire) {
           const motifRegex = {
             contrefacon: /contrefa[cç]on|counterfeit|f[aä]lschung/i,
             automatisation: /automatisation|automation|bot/i,
@@ -837,13 +859,14 @@ async function prefillRecours(id) {
         const areas = [...document.querySelectorAll('textarea, [contenteditable="true"]')].filter((t) => {
           if (!isVisible(t)) return false;
           const r = t.getBoundingClientRect();
-          return r.width > 100 && r.height > 50;
+          return r.width > 100 && r.height > (surFormulaire ? 10 : 50); // champ d'une ou deux lignes sur le formulaire Vinted
         }).sort((a, b) => (b.offsetHeight * b.offsetWidth) - (a.offsetHeight * a.offsetWidth));
-        let filled = false;
+        let filled = false, deja = false;
         if (areas.length) {
           const ta = areas[0];
           const current = ta.value !== undefined ? ta.value : ta.textContent;
-          if (!current || current.length < 20) {
+          deja = !!current && current.trim().length >= 20; // du texte écrit à la main n'est jamais remplacé
+          if (!deja) {
             if (ta.tagName === 'TEXTAREA') {
               const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
               setter.call(ta, txt);
@@ -854,7 +877,7 @@ async function prefillRecours(id) {
             filled = true;
           }
         }
-        return { appealClicked, motifSet, filled, areas: areas.length, url: location.href };
+        return { appealClicked, motifSet, filled, deja, areas: areas.length, url: location.href };
       } catch (e) { return { error: e.message }; }
     })()`;
     const r = await c.send('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true }, sessionId);
@@ -865,7 +888,7 @@ async function prefillRecours(id) {
     if (v && v.appealClicked) bits.push('bouton « Faire appel » cliqué');
     if (v && v.motifSet) bits.push(`motif « ${motif} » sélectionné`);
     if (v && v.filled) bits.push('texte pré-rempli');
-    if (bits.length) log(`${pcode(p)} : ${bits.join(', ')} — relis et clique Envoyer`, 'success');
+    if (bits.length) log(`${pcode(p)} : ${bits.join(', ')}. Relis tout, puis envoie toi-même`, 'success');
     else log(`${pcode(p)} : rien à pré-remplir sur cette page (va sur la conv de blocage puis clique « Pré-remplir »)`, 'warn');
     return v;
   } finally {
@@ -4898,6 +4921,7 @@ async function optimUndo() {
 // ── Démarrage ─────────────────────────────────────────
 app.whenReady().then(() => {
   log(`GB Browser ${app.getVersion()} démarré (Electron ${process.versions.electron})`);
+  if (/vide-grenier, braderies et chez des particuliers/.test(store.settings.recoursTemplate || '')) { store.settings.recoursTemplate = ''; save(); } // ancien modèle, faux pour cette activité
   setupIPC();
   createWindow();
   setupTray();

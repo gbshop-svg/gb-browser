@@ -1148,8 +1148,8 @@ function pageSettings() {
               <input class="input mono" id="set-recours-url" value="${esc(s.recoursUrl || 'https://www.vinted.fr/help/customer-support')}" placeholder="https://www.vinted.fr/help/customer-support">
               <div class="hint">URL ouverte automatiquement quand tu cliques « Envoyer le recours » sur un profil banni.</div></div>
             <div class="field"><label>Modèle de recours</label>
-              <textarea id="set-recours-template" class="recours-template" placeholder="Bonjour,&#10;&#10;Je conteste la suspension...">${esc(s.recoursTemplate || '')}</textarea>
-              <div class="hint">Un seul recours par compte — rédige sobrement et factuellement. Le texte est pré-rempli ; tu relis et ajustes avant d'envoyer sur Vinted.</div></div>
+              <textarea id="set-recours-template" class="recours-template" placeholder="Vide : GB écrit un texte neutre avec le nom du compte, la date et le motif.">${esc(s.recoursTemplate || '')}</textarea>
+              <div class="hint">Un seul recours par compte. N’écris que des choses vraies : tu relis toujours avant d’envoyer sur Vinted.</div></div>
           </div>
           <div class="card-foot"><button class="btn primary" data-act="save-recours">${ic('check')}Enregistrer le modèle</button></div>
         </div>
@@ -1600,7 +1600,7 @@ const ACTIONS = {
   'prefill-recours': async (el) => {
     const r = await gb.invoke('profile:prefillRecours', el.dataset.id);
     if (r && r.ok === false) toast(r.error || 'Pré-remplissage impossible', 'err');
-    else toast('Texte pré-rempli — relis et ajuste si besoin');
+    else { const v = (r && r.result) || {}; toast(v.filled ? 'Texte rempli : relis tout avant d’envoyer' : v.deja ? 'Il y a déjà du texte : je n’y touche pas' : v.appealClicked ? 'Formulaire ouvert : reclique sur Pré-remplir s’il reste vide' : 'Formulaire pas trouvé : ouvre « Faire appel » dans le message de Vinted', v.filled || v.deja ? 'ok' : 'err'); }
   },
   'mark-recours-sent': async (el) => {
     const p = prof(el.dataset.id); if (!p) return;
