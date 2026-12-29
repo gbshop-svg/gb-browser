@@ -6,15 +6,16 @@ const HOOK_RE = /^https:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/api\/webh
 const CATS = {
   crash: ['Profil planté', 'Profil relancé', 'Relance suspendue', 'Mode nuit', 'Ouverture incomplète', 'Profil bloqué', 'Vinted ne répond plus'],
   proxy: ['Proxy hors ligne', 'IP changée de pays', 'IP partagée entre comptes', 'Empreinte partagée'],
-  account: ['Compte Vinted déconnecté', 'Restriction Vinted', 'Compte banni à vie', 'Compte réhabilité', 'Recours à envoyer'],
+  account: ['Compte Vinted déconnecté', 'Restriction Vinted', 'Recours à envoyer'],
+  recours: ['Compte banni à vie', 'Compte réhabilité', 'Recours accepté', 'Recours refusé', 'Recours : réponse à lire'],
   dotb: ['DotB : démarrage incomplet', 'DotB ne démarre pas', 'DotB hors ligne', 'Beaucoup de publications'],
   order: ['Nouvelle commande Vinted'],
   machine: ['VPS saturé', 'VPS de nouveau fluide'],
   info: [], // tout le reste (contrôle du matin, fin de chauffe, mise à jour prête…)
 };
-const DEFAULT_CATS = { crash: true, proxy: true, account: true, dotb: true, order: true, machine: true, info: false };
+const DEFAULT_CATS = { crash: true, proxy: true, account: true, recours: true, dotb: true, order: true, machine: true, info: false };
 const catOf = (title) => Object.keys(CATS).find((k) => CATS[k].includes(title)) || 'info';
-const COLORS = { crash: 0xef4444, proxy: 0xf59e0b, account: 0xef4444, dotb: 0xf59e0b, order: 0x22c55e, machine: 0xf97316, info: 0x64748b };
+const COLORS = { crash: 0xef4444, proxy: 0xf59e0b, account: 0xef4444, recours: 0x1e3a6e, dotb: 0xf59e0b, order: 0x22c55e, machine: 0xf97316, info: 0x64748b };
 
 const validUrl = (u) => HOOK_RE.test(String(u || '').trim());
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

@@ -209,12 +209,12 @@ function render() {
   const d = S.data;
   document.body.classList.toggle('light', isLight(d));
   $$('.nav-item').forEach((a) => a.classList.toggle('active', a.dataset.page === S.page));
-  $('#nc-profiles').textContent = d.profiles.length;
+  $('#nc-profiles').textContent = d.profiles.filter((p) => !p.archived).length;
   $('#nc-mur').textContent = d.profiles.filter((p) => p.open).length;
   $('#nc-proxies').textContent = d.profiles.filter((p) => p.px).length;
   $('#nc-ext').textContent = d.extensions.filter((e) => e.enabled).length;
   $('#nc-acc').textContent = (d.accounts || []).filter((a) => !a.addedProfileId).length;
-  $('#nc-health').textContent = d.profiles.filter((p) => p.health && (p.health.level === 'fragile' || p.health.level === 'critique' || p.health.prudenceAdvised)).length;
+  $('#nc-health').textContent = d.profiles.filter((p) => p.health && (p.health.level === 'fragile' || p.health.level === 'critique' || p.health.prudenceAdvised) && !p.archived).length;
 
   const accs = dotbAccounts();
   const online = accs ? accs.filter(accOnline).length : 0;
@@ -303,7 +303,8 @@ function profileCell(p, withVinted = false) {
 function filteredProfiles() {
   const q = S.search.trim().toLowerCase();
   return S.data.profiles
-    .filter((p) => (S.filter === 'all' ? true : S.filter === 'open' ? p.open : S.filter === 'banned' ? p.banned : p.status === S.filter))
+    .filter((p) => (S.filter === 'done' ? p.archived : !p.archived))
+    .filter((p) => (S.filter === 'all' || S.filter === 'done' ? true : S.filter === 'open' ? p.open : S.filter === 'banned' ? p.banned : p.status === S.filter))
     .filter((p) => !S.group || p.group === S.group)
     .filter((p) => !q || [p.name, p.group, p.notes, p.px && p.px.label, p.proxyTest && p.proxyTest.ip, pcode(p.num), p.dotbAccountLabel, ...(p.tags || [])].join(' ').toLowerCase().includes(q))
     .sort((a, b) => a.num - b.num);
@@ -311,7 +312,8 @@ function filteredProfiles() {
 
 function pageProfiles() {
   const d = S.data;
-  const ps = d.profiles;
+  const ps = d.profiles.filter((p) => !p.archived), finis = d.profiles.length - ps.length;
+  if (S.filter === 'done' && !finis) S.filter = 'all';
   const openN = ps.filter((p) => p.open).length;
   if (S.group && !ps.some((p) => p.group === S.group)) S.group = ''; // groupe vidé ou renommé
   const list = filteredProfiles();
@@ -325,7 +327,8 @@ function pageProfiles() {
   const bannedN = ps.filter((p) => p.banned).length;
   const chips = [{ k: 'all', label: 'Tous', n: ps.length }, { k: 'open', label: 'Ouverts', n: openN, color: '#3b82f6' }]
     .concat(bannedN ? [{ k: 'banned', label: 'Bannis', n: bannedN, color: '#ef4444' }] : [])
-    .concat(STATUSES.map((s) => ({ k: s.k, label: s.label, color: s.color, n: ps.filter((p) => p.status === s.k).length })));
+    .concat(STATUSES.map((s) => ({ k: s.k, label: s.label, color: s.color, n: ps.filter((p) => p.status === s.k).length })))
+    .concat(finis ? [{ k: 'done', label: 'Terminés', n: finis }] : []);
 
   return `${head('Profils', `${ps.length} profils · ${openN} ouvert(s)`, `
       <button class="btn" data-act="import-menu">${ic('download')}Importer</button>
@@ -346,7 +349,7 @@ function pageProfiles() {
       return `<div class="card recours-banner" data-act="filter-banned" >
         ${ic('alert')}
         <div style="flex:1"><b>Comptes bannis à vie</b> · ${parts.join(' · ')}</div>
-        <span style="font-size:13px;opacity:.8">Clic pour voir ›</span>
+        ${recoursSent ? '<button class="btn sm" data-act="verifier-recours">Vérifier les réponses</button>' : ''}<span style="font-size:13px;opacity:.8">Clic pour voir ›</span>
       </div>`;
     })()}
     <div class="card table-card" style="flex:1;min-height:300px">
@@ -432,8 +435,9 @@ function rowProfile(p) {
   // Un gros bouton rouge « Envoyer le recours » remplace tout, sauf si le recours est déjà envoyé (statut 'sent').
   let action;
   if (p.banned) {
-    if (p.recoursStatus === 'sent') {
-      action = `<button class="btn" data-act="mark-recours-rejected" data-id="${p.id}" title="Si Vinted a refusé le recours">${ic('xcircle')}Refusé</button><button class="btn sm" data-act="unmark-banned" data-id="${p.id}" title="Annuler le ban (si tu l'as marqué par erreur)">Réactiver</button>`;
+    if (p.recoursStatus === 'sent' || p.archived) {
+      if (p.archived) action = `<button class="btn sm" data-act="voir-reponse" data-id="${p.id}">Voir la réponse</button><button class="btn sm" data-act="sortir" data-id="${p.id}">Remettre dans la liste</button><button class="btn sm danger" data-act="supprimer-fini" data-id="${p.id}">Supprimer</button>`;
+      else action = `${p.open ? `<button class="btn close-btn" data-act="close" data-id="${p.id}">Fermer</button>` : ''}<button class="btn open-btn" data-act="voir-reponse" data-id="${p.id}">Voir la réponse</button><button class="btn" data-act="mark-recours-rejected" data-id="${p.id}" title="Si Vinted a refusé le recours">${ic('xcircle')}Refusé</button><button class="btn sm" data-act="unmark-banned" data-id="${p.id}" title="Annuler le ban (si tu l'as marqué par erreur)">Réactiver</button>`;
     } else if (p.open) {
       // Profil ouvert en mode recours
       action = `<button class="btn" data-act="show" data-id="${p.id}">${ic('play')}Afficher</button><button class="btn" data-act="prefill-recours" data-id="${p.id}" title="Re-pré-remplir le texte">Pré-remplir</button><button class="btn open-btn" data-act="mark-recours-sent" data-id="${p.id}" title="Je viens de cliquer Envoyer sur Vinted">${ic('check')}Recours envoyé</button>`;
@@ -452,12 +456,13 @@ function rowProfile(p) {
   if (p.banned) {
     // 2.9.91 : si un recours a été déclenché depuis le SaaS et n'est pas encore envoyé, on l'affiche
     const triggered = p.currentRecoursText && p.recoursStatus !== 'sent';
-    const sub = p.recoursStatus === 'sent' ? 'recours envoyé'
+    const j = p.recoursSentAt ? Math.floor((Date.now() - Date.parse(p.recoursSentAt)) / 864e5) : null;
+    const sub = p.recoursStatus === 'sent' ? (p.recoursLu ? 'réponse à lire' : `recours envoyé ${j ? `il y a ${j} j` : j === 0 ? 'aujourd’hui' : ''}`)
       : p.recoursStatus === 'rejected' ? 'recours refusé'
       : p.recoursStatus === 'accepted' ? 'recours accepté'
       : triggered ? 'recours lancé depuis le site'
       : 'recours à faire';
-    statusBadge = `<span class="badge red" title="${esc(p.banReason || 'Compte Vinted banni à vie')}" >Banni, ${sub}</span>`;
+    statusBadge = `<span class="badge red" title="${esc([p.banReason || 'Compte Vinted banni à vie', p.recoursNote].filter(Boolean).join(' · '))}">Banni, ${sub}</span>`;
   } else {
     statusBadge = `<span class="badge grey status-click" data-act="row-status" data-id="${p.id}">${st ? `<span class="bd" style="background:${st.color}"></span>${st.label}` : '—'}</span>`;
   }
@@ -545,7 +550,7 @@ function morningCard() {
 
 function pageHealthScore() {
   const d = S.data;
-  const ps = [...d.profiles];
+  const ps = d.profiles.filter((p) => !p.archived);
   const H = (p) => p.health || { score: 0, level: 'critique' };
   const cnt = (f) => ps.filter(f).length;
   const counts = {
@@ -617,7 +622,7 @@ function pageHealth() {
 
 function pageHealthTech(tabs) {
   const d = S.data;
-  const ps = [...d.profiles].sort((a, b) => a.num - b.num);
+  const ps = d.profiles.filter((p) => !p.archived).sort((a, b) => a.num - b.num);
   const ram = S.ram || { profiles: {}, total: 0, free: 0 };
   const usedByProfiles = Object.values(ram.profiles || {}).reduce((a, b) => a + b, 0);
   const issues = ps.filter((p) => healthIssues(p).length);
@@ -725,7 +730,7 @@ function proxyState(p) {
 
 function pageProxies() {
   const d = S.data;
-  const ps = [...d.profiles].sort((a, b) => a.num - b.num);
+  const ps = d.profiles.filter((p) => !p.archived).sort((a, b) => a.num - b.num);
   const counts = {
     all: ps.length,
     set: ps.filter((p) => p.px).length,
@@ -1209,14 +1214,14 @@ function groupMenu(anchor, ids) {
     '-', { label: 'Nouveau groupe…', icon: 'plus', run: () => groupModal('Nouveau groupe', '', set) }, { label: 'Retirer du groupe', run: () => set('') }]);
 }
 // ── Carte Discord (Paramètres) ───────────────────────
-const DISCORD_CATS = [['crash', 'Profil planté ou relancé'], ['proxy', 'Proxy hors ligne, problème d’IP'], ['account', 'Compte déconnecté, restreint ou banni'], ['dotb', 'Problème DotB'], ['order', 'Nouvelle commande'], ['machine', 'VPS saturé plus de 5 min'], ['info', 'Le reste : contrôle du matin, mise à jour prête…']];
+const DISCORD_CATS = [['crash', 'Profil planté ou relancé'], ['proxy', 'Proxy hors ligne, problème d’IP'], ['recours', 'Compte banni, réponse à un recours'], ['account', 'Compte déconnecté, restreint ou banni'], ['dotb', 'Problème DotB'], ['order', 'Nouvelle commande'], ['machine', 'VPS saturé plus de 5 min'], ['info', 'Le reste : contrôle du matin, mise à jour prête…']];
 function discordCard(s) {
   // Relié au site : tout passe par le bot GB, rien à régler ici
   if (s.hasGbKey) return `<div class="card">
     <div class="card-head"><div class="hi" style="color:#5865f2;background:rgba(88,101,242,.14)">${ic('bolt')}</div>
       <div><h3>Bot GB sur Discord</h3><div class="hs">Passe par ton site, avec le bot que tu as déjà.</div></div></div>
     <div class="setrow"><div class="st"><b>Commandes</b><span><b class="mono" style="display:inline">/vps</b> l’état et les courbes, <b class="mono" style="display:inline">/ouvrir</b> et <b class="mono" style="display:inline">/fermer</b> un groupe ou un profil. Écris <b class="mono" style="display:inline">/organiser</b> une fois pour créer le salon VPS.</span></div></div>
-    ${DISCORD_CATS.filter(([k]) => ['crash', 'proxy', 'machine'].includes(k)).map(([k, l]) => `<div class="setrow"><div class="st"><b>${l}</b><span>Dans le salon Alertes.</span></div><div class="toggle ${s.discordCats[k] ? 'on' : ''}" data-act="discord-cat" data-k="${k}"></div></div>`).join('')}
+    ${DISCORD_CATS.filter(([k]) => ['crash', 'proxy', 'machine', 'recours'].includes(k)).map(([k, l]) => `<div class="setrow"><div class="st"><b>${l}</b><span>Dans le salon Alertes.</span></div><div class="toggle ${s.discordCats[k] ? 'on' : ''}" data-act="discord-cat" data-k="${k}"></div></div>`).join('')}
     ${s.hasDiscord ? '<div class="card-foot"><button class="btn" data-act="discord-remove">Retirer l’ancien lien Discord</button></div>' : ''}
   </div>`;
   return `<div class="card">
@@ -1609,11 +1614,15 @@ const ACTIONS = {
     if (r && r.ok === false) toast(r.error || 'Erreur', 'err');
     else toast('Recours marqué comme envoyé — en attente de Vinted');
   },
+  'verifier-recours': async () => { toast('Je vérifie chaque compte, un par un…'); const r = await gb.invoke('recours:verifier'); toast(r && r.ok ? `${r.total} recours vérifié(s) : ${r.accepte || 0} accepté(s), ${r.refuse || 0} refusé(s), ${r.a_lire || 0} à lire` : (r && r.error) || 'Impossible', r && r.ok ? 'ok' : 'err'); },
+  'voir-reponse': async (el) => { toast('J’ouvre la conversation…'); const r = await gb.invoke('profile:voirReponse', el.dataset.id); if (r && r.ok === false) toast(r.error || 'Impossible d’ouvrir', 'err'); },
+  sortir: async (el) => { await gb.invoke('profile:sortir', el.dataset.id); toast('Remis dans la liste, recours en attente', 'ok'); },
+  'supprimer-fini': async (el) => { const p = prof(el.dataset.id); if (!p || !confirm(`Supprimer ${pcode(p.num)} ${p.name} pour de bon ?\n\nLa connexion et les cookies sont effacés, c’est impossible à annuler. Vérifie d’abord qu’il ne reste ni argent dans le porte-monnaie, ni commande en cours.`)) return; await gb.invoke('profile:delete', [p.id]); toast('Profil supprimé', 'ok'); },
   'mark-recours-rejected': async (el) => {
     const p = prof(el.dataset.id); if (!p) return;
     if (!confirm(`Vinted a refusé le recours pour ${pcode(p.num)} ${p.name} ?`)) return;
     await gb.invoke('profile:markRecoursRejected', el.dataset.id);
-    toast('Recours marqué comme refusé');
+    toast('Profil rangé dans « Terminés »', 'ok');
   },
   'unmark-banned': async (el) => {
     const p = prof(el.dataset.id); if (!p) return;
@@ -1708,13 +1717,13 @@ const ACTIONS = {
       // 2.9.90 : actions ban à vie + recours (toujours visibles pour pouvoir annuler un ban par erreur)
       { header: 'Ban à vie & recours' },
       ...(p.banned ? [
-        { label: 'Envoyer le recours', icon: 'warning', run: () => actions['send-recours']({ dataset: { id: p.id } }) },
+        { label: 'Envoyer le recours', icon: 'alert', run: () => ACTIONS['send-recours']({ dataset: { id: p.id } }) },
         p.recoursStatus === 'sent'
-          ? { label: 'Marquer le recours comme refusé par Vinted', icon: 'x', run: () => actions['mark-recours-rejected']({ dataset: { id: p.id } }) }
-          : { label: 'Marquer le recours comme envoyé', icon: 'check', run: () => actions['mark-recours-sent']({ dataset: { id: p.id } }) },
-        { label: 'Annuler le ban (réactiver le profil)', icon: 'refresh', run: () => actions['unmark-banned']({ dataset: { id: p.id } }) },
+          ? { label: 'Marquer le recours comme refusé par Vinted', icon: 'xcircle', run: () => ACTIONS['mark-recours-rejected']({ dataset: { id: p.id } }) }
+          : { label: 'Marquer le recours comme envoyé', icon: 'check', run: () => ACTIONS['mark-recours-sent']({ dataset: { id: p.id } }) },
+        { label: 'Annuler le ban (réactiver le profil)', icon: 'refresh', run: () => ACTIONS['unmark-banned']({ dataset: { id: p.id } }) },
       ] : [
-        { label: 'Marquer comme banni à vie', icon: 'warning', danger: true, run: () => actions['mark-banned']({ dataset: { id: p.id } }) },
+        { label: 'Marquer comme banni à vie', icon: 'alert', danger: true, run: () => ACTIONS['mark-banned']({ dataset: { id: p.id } }) },
       ]),
     ];
     openMenu(el, [
@@ -1729,8 +1738,8 @@ const ACTIONS = {
       // 2.9.93 : « Marquer banni à vie » remonte au niveau principal (Raphaël : « y a tellement de truc »).
       // Plus besoin de passer par « Plus d'options… » pour désactiver un compte perdu.
       p.banned
-        ? { label: 'Envoyer le recours', icon: 'alert', run: () => actions['send-recours']({ dataset: { id: p.id } }) }
-        : { label: 'Marquer banni à vie', icon: 'alert', run: () => actions['mark-banned']({ dataset: { id: p.id } }) },
+        ? { label: 'Envoyer le recours', icon: 'alert', run: () => ACTIONS['send-recours']({ dataset: { id: p.id } }) }
+        : { label: 'Marquer banni à vie', icon: 'alert', run: () => ACTIONS['mark-banned']({ dataset: { id: p.id } }) },
       { label: 'Plus d’options…', icon: 'dots', run: () => setTimeout(() => openMenu(el, more), 0) },
       '-',
       { label: 'Supprimer', icon: 'trash', danger: true, run: () => {

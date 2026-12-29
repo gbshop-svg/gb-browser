@@ -21,6 +21,7 @@ const optimize = require('./optimize');
 const { Discord, LoadWatch, validUrl: validHook, DEFAULT_CATS, catOf } = require('./discord');
 const { History } = require('./history');
 const { Repair } = require('./repair');
+const { lire: lireRecours } = require('./recours');
 
 app.disableHardwareAcceleration();
 
@@ -731,7 +732,16 @@ async function findBlockingConvUrl(id) {
 
 // 2.9.92 : orchestration complète d'un recours — ouvre le profil (recours only), trouve la conv de blocage
 // si l'URL n'est pas déjà connue, navigue vers la conv, puis pré-remplit le formulaire. Fire-and-forget.
+const recoursEnCours = new Set(); // deux clics de suite : un seul parcours
 async function runRecoursFlow(id) {
+  if (recoursEnCours.has(id)) return;
+  recoursEnCours.add(id);
+  try { await recoursFlow(id); } finally { recoursEnCours.delete(id); }
+}
+const CONV = /vinted\.[a-z.]+\/inbox\/([0-9a-z-]{6,})/i;
+/** Où en est l'utilisateur ? Sur le formulaire, ou dans un message ouvert. */
+const surRecours = (p, quoi) => withPage(p, async (_, pages) => pages.some((x) => (quoi === 'formulaire' ? PAGE_RECOURS : CONV).test(x.url || ''))).catch(() => false);
+async function recoursFlow(id) {
   const p = findProfile(id);
   if (!p) throw new Error('Profil introuvable');
   setTimeout(() => guetterRecours(id).catch(() => {}), 20000);
@@ -742,13 +752,16 @@ async function runRecoursFlow(id) {
     if (!res.ok) throw new Error(res.error || 'Ouverture impossible');
     await sleep(15000); // laisse la page charger entièrement
   }
+  // L'utilisateur est allé plus vite (formulaire ou message déjà ouvert) : on ne le ramène JAMAIS en arrière
+  if (await surRecours(p, 'formulaire')) { guetterRecours(id).catch(() => {}); return; }
   // 2) Si on n'a pas l'URL de la conv, on la cherche dans l'inbox
-  if (!p.currentRecoursUrl) {
+  if (!p.currentRecoursUrl && !(await surRecours(p, 'message'))) {
     log(`${pcode(p)} : recherche de la conv de blocage dans /inbox…`, 'info');
     try {
       const url = await findBlockingConvUrl(id);
       p.currentRecoursUrl = url;
       save(); broadcast();
+      if (await surRecours(p, 'formulaire') || await surRecours(p, 'message')) { guetterRecours(id).catch(() => {}); return; } // il a navigué pendant la recherche
       // 3) Navigue vers la conv trouvée
       const c = await CDP.forPort(portOf(p));
       try {
@@ -768,6 +781,7 @@ async function runRecoursFlow(id) {
   }
   // 4) Pré-remplit (clique Faire appel, sélectionne le motif, colle le texte)
   await sleep(2000);
+  if (await surRecours(p, 'formulaire')) { guetterRecours(id).catch(() => {}); return; }
   const v = await prefillRecours(id).catch(() => null); // la page peut changer pendant le clic : le guet prend la suite
   if (!v || !(v.filled || v.deja)) guetterRecours(id).catch(() => {});
 }
@@ -788,6 +802,17 @@ function texteRecours(p) {
 const PAGE_RECOURS = /vinted\.[a-z.]+\/dsa\/notice_appeal/i;
 /** L'utilisateur clique lui-même « Faire appel » : dès que le formulaire s'ouvre (10 min max), le texte s'y met. */
 const guetRecours = new Set();
+async function texteConv(c, t) {
+  const { sessionId } = await c.send('Target.attachToTarget', { targetId: t.targetId, flatten: true });
+  const r = await c.send('Runtime.evaluate', { expression: "JSON.stringify({ u: location.href, t: (document.querySelector('main') || document.body).innerText.slice(0, 20000) })", returnByValue: true }, sessionId, 10000).catch(() => null);
+  await c.send('Target.detachFromTarget', { sessionId }).catch(() => {});
+  try { return JSON.parse(r.result.value); } catch { return { u: '', t: '' }; }
+}
+async function noterConv(p, c, t) {
+  const v = await texteConv(c, t), m = CONV.exec(v.u);
+  if (!m || v.t.length < 80 || !/bloqu|suspend|d[ée]sactiv|blocked/i.test(v.t)) return;
+  p.recoursConv = `https://www.vinted.fr/inbox/${m[1]}`; p.recoursAvant = v.t; save();
+}
 async function guetterRecours(id) {
   if (guetRecours.has(id)) return;
   guetRecours.add(id);
@@ -795,10 +820,79 @@ async function guetterRecours(id) {
     for (const fin = Date.now() + 600e3; Date.now() < fin; await sleep(3000)) {
       const p = findProfile(id);
       if (!p || p.recoursStatus === 'sent' || !(await portAlive(portOf(p)))) return;
-      const ici = await withPage(p, async (_, pages) => pages.some((x) => PAGE_RECOURS.test(x.url))).catch(() => false);
+      const ici = await withPage(p, async (c, pages) => {
+        const f = pages.find((x) => PAGE_RECOURS.test(x.url));
+        if (f) { const m = /conversation_id=([0-9a-z-]{6,})/i.exec(f.url); if (m && !(p.recoursConv || '').includes(m[1])) { if (p.recoursConv) p.recoursAvant = null; p.recoursConv = `https://www.vinted.fr/inbox/${m[1]}`; save(); } return true; }
+        const v = pages.find((x) => CONV.test(x.url));
+        if (v) await noterConv(p, c, v); // le message du ban, tel qu'il est avant le recours
+        return false;
+      }).catch(() => false);
       if (ici) { await sleep(1500); const v = await prefillRecours(id).catch(() => null); if (v && (v.filled || v.deja)) return; }
     }
   } finally { guetRecours.delete(id); }
+}
+
+// ── Suivi des recours envoyés : une vérification par nuit, après la fermeture des comptes ──
+/** Rangé : plus dans la liste ni sur le site, jamais rouvert. Rien n'est effacé tant que l'utilisateur ne clique pas « Supprimer ». */
+function rangerProfil(p) {
+  p.archived = true; p.archivedAt = new Date().toISOString(); p.recoursStatus = 'rejected';
+  store.keepOpen = (store.keepOpen || []).filter((x) => x !== p.id); store.nightClosed = (store.nightClosed || []).filter((x) => x !== p.id);
+  if (openSet.has(p.id)) closeProfile(p.id, { quiet: true }).catch(() => {});
+}
+async function ouvrirReponse(p) {
+  if (!(await portAlive(portOf(p)))) {
+    const r = await openProfile(p.id, { recoursOnly: true, url: p.recoursConv || 'https://www.vinted.fr/inbox' });
+    if (!r.ok) throw new Error(r.error || 'ouverture impossible');
+    await waitAlive(portOf(p), 20000);
+  } else if (p.recoursConv) await withPage(p, (c) => c.send('Target.createTarget', { url: p.recoursConv }));
+}
+async function verifierRecours(p) {
+  const dejaOuvert = openSet.has(p.id);
+  try {
+    if (!p.recoursConv) p.recoursConv = await findBlockingConvUrl(p.id).catch(() => null);
+    await ouvrirReponse(p);
+    let v = { u: '', t: '' };
+    for (let i = 0; i < 10; i++) {
+      await sleep(3000);
+      v = await withPage(p, async (c, pages) => { const t = pages.find((x) => CONV.test(x.url || '')); return t ? texteConv(c, t) : { u: '', t: '' }; }).catch(() => v);
+      if (CONV.test(v.u) && v.t.length > 200 && i >= 2) break;
+    }
+    p.recoursVuAt = new Date().toISOString();
+    if (!CONV.test(v.u) || v.t.length < 80) { p.recoursNote = 'Message pas lisible : ouvre-le pour vérifier'; return 'illisible'; }
+    const x = lireRecours(v.t, p.recoursAvant || '', p.recoursTexte || texteRecours(p)), qui = `${pcode(p)} ${p.name}`;
+    p.recoursNote = x.extrait || '';
+    if (x.etat === 'accepte') {
+      Object.assign(p, { banned: false, banIgnore: new Date().toISOString(), banSource: null, banReason: null, recoursStatus: 'accepted' });
+      notify('Recours accepté', `${qui} est débloqué par Vinted. Le profil est réactivé, tu peux le rouvrir.\n« ${x.extrait} »`);
+    } else if (x.etat === 'refuse') {
+      rangerProfil(p);
+      notify('Recours refusé', `${qui} : Vinted garde le compte bloqué. Le profil est rangé dans « Terminés », il ne s’ouvrira plus.\n« ${x.extrait} »`);
+    } else if (x.etat === 'a_lire' && p.recoursLu !== x.extrait) {
+      p.recoursLu = x.extrait; // la même réponse n'est signalée qu'une fois
+      notify('Recours : réponse à lire', `${qui} : ouvre « Voir la réponse » dans GB Browser.\n« ${x.extrait} »`);
+    }
+    if (!p.recoursAvant) p.recoursAvant = v.t; // recours envoyé avant cette version : le point de départ est aujourd'hui
+    return x.etat;
+  } finally {
+    save(); broadcast();
+    if (!dejaOuvert) { await closeProfile(p.id, { quiet: true }).catch(() => {}); }
+  }
+}
+let suiviBusy = false;
+async function suiviRecours() {
+  if (suiviBusy) return { ok: false, error: 'Vérification déjà en cours' };
+  suiviBusy = true;
+  const l = store.profiles.filter((p) => p.banned && !p.archived && p.recoursStatus === 'sent'), n = {};
+  try {
+    for (const p of l) {
+      if (busy.has(p.id) || launching.has(p.id)) continue;
+      const e = await verifierRecours(p).catch((err) => { log(`${pcode(p)} : vérification du recours impossible (${err.message})`, 'warn'); return 'illisible'; });
+      n[e] = (n[e] || 0) + 1;
+      await sleep(5000);
+    }
+    if (l.length) log(`Recours vérifiés : ${l.length} · ${['accepte', 'refuse', 'a_lire', 'attente', 'illisible'].filter((k) => n[k]).map((k) => `${n[k]} ${{ accepte: 'accepté(s)', refuse: 'refusé(s)', a_lire: 'à lire', attente: 'sans réponse', illisible: 'pas lisible(s)' }[k]}`).join(', ')}`, 'info');
+    return { ok: true, total: l.length, ...n };
+  } finally { suiviBusy = false; }
 }
 
 // 2.9.90/91 : pré-remplissage du formulaire « Faire appel » de Vinted.
@@ -818,6 +912,7 @@ async function prefillRecours(id) {
     const { targetInfos } = await c.send('Target.getTargets');
     const pages = targetInfos.filter((t) => t.type === 'page' && /vinted\./i.test(t.url || ''));
     if (!pages.length) throw new Error('Aucun onglet Vinted ouvert');
+    { const v = pages.find((t) => CONV.test(t.url || '')); if (v && !pages.some((t) => PAGE_RECOURS.test(t.url || ''))) await noterConv(p, c, v).catch(() => {}); }
     // Préfère une conv /inbox/{uuid} si plusieurs onglets Vinted ouverts
     const target = pages.find((t) => PAGE_RECOURS.test(t.url || '')) || pages.find((t) => /\/inbox\//.test(t.url || '')) || pages[0];
     const { sessionId } = await c.send('Target.attachToTarget', { targetId: target.targetId, flatten: true });
@@ -2165,6 +2260,7 @@ async function scheduler() {
   try {
     const now = Date.now();
     const d = today();
+    { const h = parisNow(); if ((h.h > 0 || h.m >= 5) && h.h < 4 && !nightRunning && (!nightOn() || store.nightStartedDay === d) && store.recoursDay !== d) { store.recoursDay = d; save(); suiviRecours().catch((e) => log(`Recours : ${e.message}`, 'warn')); } }
     if (nightOn() && !nightRunning) {
       if (inNight() && store.nightStartedDay !== d) { store.nightStartedDay = d; save(); nightStart().catch((e) => log(`Mode nuit : ${e.message}`, 'error')); }
       else if (parisNow().h >= NIGHT_TO && store.nightStartedDay === d && store.nightEndedDay !== d) { store.nightEndedDay = d; save(); nightEnd().catch((e) => log(`Fin de nuit : ${e.message}`, 'error')); }
@@ -2721,7 +2817,7 @@ function applyBannis(bannis, leves) {
   for (const id of leves) {
     const p = findProfile(id);
     if (!p || !p.banned || p.banSource !== 'saas') continue;
-    Object.assign(p, { banned: false, banDate: null, banReason: null, banSource: null, recoursStatus: null }); leve++;
+    Object.assign(p, { banned: false, archived: false, banDate: null, banReason: null, banSource: null, recoursStatus: null }); leve++;
     log(`${pcode(p)} ${p.name} : débloqué par Vinted d’après le site, profil réactivé`, 'success');
     notify('Compte réhabilité', `${pcode(p)} ${p.name} : tu peux le rouvrir`);
   }
@@ -3959,7 +4055,7 @@ process.on('exit', () => history.save());
 let lastLoad = { cpu: 0, ram: 0 };
 
 // ── Lien avec le bot GB (site GB SHOP) : le site affiche l'état du VPS et dépose les ordres, GB Browser les relève ──
-const SITE_ALERTS = ['crash', 'proxy', 'machine']; // le reste (ventes, comptes déconnectés, DotB) : le site prévient déjà lui-même
+const SITE_ALERTS = ['crash', 'proxy', 'machine', 'recours']; // le reste (ventes, comptes déconnectés, DotB) : le site prévient déjà lui-même
 const siteBase = () => (store.settings.gbUrl || '').replace(/\/+$/, '');
 /** Envoie une alerte par le bot GB. false = pas parti (site pas à jour, injoignable…). */
 async function siteAlert(type, titre, texte) {
@@ -4326,6 +4422,7 @@ function setupIPC() {
     const p = findProfile(id); if (!p) return { ok: false, error: 'Profil introuvable' };
     if (!p.banned) return { ok: true, already: true };
     p.banned = false;
+    p.archived = false;
     p.banIgnore = new Date().toISOString();
     p.banDate = null;
     p.banReason = null;
@@ -4382,6 +4479,7 @@ function setupIPC() {
     if (!p.banned) return { ok: false, error: 'Profil non banni' };
     p.recoursStatus = 'sent';
     p.recoursSentAt = new Date().toISOString();
+    p.recoursTexte = p.currentRecoursText || texteRecours(p); p.recoursLu = null; p.recoursNote = '';
     // 2.9.91 : nettoie les champs de déclenchement (le recours a été envoyé, plus besoin)
     p.currentRecoursText = null;
     p.currentRecoursUrl = null;
@@ -4393,13 +4491,17 @@ function setupIPC() {
     return { ok: true };
   });
 
+  handle('profile:voirReponse', async (id) => { const p = findProfile(id); if (!p) return { ok: false, error: 'Profil introuvable' }; await ouvrirReponse(p); return { ok: true }; });
+  handle('recours:verifier', () => suiviRecours());
+  handle('profile:sortir', (id) => { const p = findProfile(id); if (!p) return false; p.archived = false; p.recoursStatus = 'sent'; save(); broadcast(); return true; });
+
   // profile:markRecoursRejected → l'utilisateur apprend que Vinted a refusé le recours.
   // Le profil reste banni définitivement ; on peut le désactiver complètement de l'UI.
   handle('profile:markRecoursRejected', (id) => {
     const p = findProfile(id); if (!p) return { ok: false, error: 'Profil introuvable' };
-    p.recoursStatus = 'rejected';
+    rangerProfil(p);
     save(); broadcast();
-    log(`${pcode(p)} ${p.name} : recours refusé par Vinted — compte perdu`, 'error');
+    log(`${pcode(p)} ${p.name} : recours refusé, profil rangé dans « Terminés »`, 'warn');
     return { ok: true };
   });
 
