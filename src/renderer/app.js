@@ -300,11 +300,13 @@ function profileCell(p, withVinted = false) {
 }
 
 // ── Page Profils ─────────────────────────────────────
+// Actif = un vrai compte de vente : lié à DotB ou connecté à Vinted, pas banni, pas rangé (les profils vides et Sourcing n'en sont pas)
+const actif = (p) => !p.banned && !p.archived && !p.closedByVinted && !p.sourcing && !!(p.dotbAccountId || (p.vinted && p.vinted.login));
 function filteredProfiles() {
   const q = S.search.trim().toLowerCase();
   return S.data.profiles
     .filter((p) => (S.filter === 'done' ? p.archived : !p.archived))
-    .filter((p) => (S.filter === 'all' || S.filter === 'done' ? true : S.filter === 'open' ? p.open : S.filter === 'banned' ? p.banned : p.status === S.filter))
+    .filter((p) => (S.filter === 'all' || S.filter === 'done' ? true : S.filter === 'open' ? p.open : S.filter === 'actif' ? actif(p) : S.filter === 'banned' ? p.banned : p.status === S.filter))
     .filter((p) => !S.group || p.group === S.group)
     .filter((p) => !q || [p.name, p.group, p.notes, p.px && p.px.label, p.proxyTest && p.proxyTest.ip, pcode(p.num), p.dotbAccountLabel, ...(p.tags || [])].join(' ').toLowerCase().includes(q))
     .sort((a, b) => a.num - b.num);
@@ -325,15 +327,17 @@ function pageProfiles() {
 
   // 2.9.90 : nouvelle chip « Bannis » (uniquement s'il y en a) pour filtrer rapidement.
   const bannedN = ps.filter((p) => p.banned).length;
-  const chips = [{ k: 'all', label: 'Tous', n: ps.length }, { k: 'open', label: 'Ouverts', n: openN, color: '#3b82f6' }]
+  const actifs = ps.filter(actif), aLancer = actifs.filter((p) => !p.open && !p.launching), file = (d.file || []).length, prets = ps.filter((p) => p.status === 'ready').length;
+  const chips = [{ k: 'all', label: 'Tous', n: ps.length }, { k: 'actif', label: 'Actifs', n: actifs.length, color: 'var(--green)' }, { k: 'open', label: 'Ouverts', n: openN, color: '#3b82f6' }]
     .concat(bannedN ? [{ k: 'banned', label: 'Bannis', n: bannedN, color: '#ef4444' }] : [])
     .concat(STATUSES.map((s) => ({ k: s.k, label: s.label, color: s.color, n: ps.filter((p) => p.status === s.k).length })))
     .concat(finis ? [{ k: 'done', label: 'Terminés', n: finis }] : []);
 
   return `${head('Profils', `${ps.length} profils · ${openN} ouvert(s)`, `
       <button class="btn" data-act="import-menu">${ic('download')}Importer</button>
-      <button class="btn" data-act="open-ready">${ic('play')}Lancer READY</button>
-      <button class="btn primary" data-act="new-profile">${ic('plus')}Nouveau profil</button>`)}
+      ${prets ? `<button class="btn" data-act="open-ready">${ic('play')}Lancer READY</button>` : ''}
+      <button class="btn" data-act="new-profile">${ic('plus')}Nouveau profil</button>
+      ${file ? `<button class="btn primary" data-act="stop-file">${ic('square')}Arrêter le lancement (${file})</button>` : `<button class="btn primary" data-act="open-actifs" ${aLancer.length ? '' : 'disabled'}>${ic('play')}${aLancer.length ? `Lancer les actifs (${aLancer.length})` : 'Actifs tous ouverts'}</button>`}`)}
   <div class="page-body">
     ${lotBar()}
     ${ps.length ? parc(ps, openN, linked, onlineLinked, lastAt) : ''}
@@ -375,7 +379,7 @@ function pageProfiles() {
           <div class="inline" style="justify-content:center"><button class="btn" data-act="brave-import">${ic('download')}Importer depuis Brave</button><button class="btn primary" data-act="new-profile">${ic('plus')}Nouveau profil</button></div></div>` : `
         <table><thead><tr>
           <th style="width:36px"><input type="checkbox" id="sel-all" ${allSel ? 'checked' : ''}></th>
-          <th>Profil</th><th>Tags</th><th>Proxy</th><th>DotB</th><th>Statut</th><th style="text-align:right">Actions</th>
+          <th>Profil</th><th class="c-tags">Tags</th><th>Proxy</th><th>DotB</th><th>Statut</th><th style="text-align:right">Actions</th>
         </tr></thead><tbody>${list.map(rowProfile).join('')}</tbody></table>
         ${list.length === 0 ? '<div class="empty">Aucun profil ne correspond.</div>' : ''}`}
       </div>
@@ -402,8 +406,8 @@ function parc(ps, openN, linked, onlineLinked, lastAt) {
       <span class="lk" data-go="dotb" title="${lastAt ? `Dernière synchro ${timeFr(lastAt)}` : ''}">${dotb}</span>
       ${px.length ? `<span class="lk" data-go="proxies">Proxies : ${px.filter((p) => p.proxyTest && p.proxyTest.ok).length} en ligne sur ${px.length}</span>` : ''}
       <button class="btn sm" data-go="mur">${ic('grid')}Voir les écrans</button></div>
-    <div class="cases">${l.map((p) => { const s = souci(p), st = p.banned ? 'banni' : p.launching && !p.open ? 'lance' : p.open ? 'ouvert' : 'ferme';
-      const etat = { banni: 'banni', lance: 'lancement en cours', ouvert: 'ouvert, clique pour l’afficher', ferme: 'fermé, clique pour l’ouvrir' }[st];
+    <div class="cases">${l.map((p) => { const s = souci(p), st = p.banned ? 'banni' : (p.launching || (S.data.file || []).includes(p.id)) && !p.open ? 'lance' : p.open ? 'ouvert' : 'ferme';
+      const etat = { banni: 'banni', lance: p.launching ? 'lancement en cours' : 'attend son tour', ouvert: 'ouvert, clique pour l’afficher', ferme: 'fermé, clique pour l’ouvrir' }[st];
       return `<button class="case ${st}${s ? ' souci' : ''}" data-act="case" data-id="${p.id}" title="${esc(p.name)} : ${etat}${s ? ` (${s})` : ''}">${p.num}</button>`; }).join('')}</div>
   </div>`;
 }
@@ -437,7 +441,7 @@ function rowProfile(p) {
   if (p.banned) {
     if (p.recoursStatus === 'sent' || p.archived) {
       if (p.archived) action = `<button class="btn sm" data-act="voir-reponse" data-id="${p.id}">Voir la réponse</button><button class="btn sm" data-act="sortir" data-id="${p.id}">Remettre dans la liste</button><button class="btn sm danger" data-act="supprimer-fini" data-id="${p.id}">Supprimer</button>`;
-      else action = `${p.open ? `<button class="btn close-btn" data-act="close" data-id="${p.id}">Fermer</button>` : ''}<button class="btn open-btn" data-act="voir-reponse" data-id="${p.id}">Voir la réponse</button><button class="btn" data-act="mark-recours-rejected" data-id="${p.id}" title="Si Vinted a refusé le recours">${ic('xcircle')}Refusé</button><button class="btn sm" data-act="unmark-banned" data-id="${p.id}" title="Annuler le ban (si tu l'as marqué par erreur)">Réactiver</button>`;
+      else action = `${p.open ? `<button class="btn close-btn" data-act="close" data-id="${p.id}">Fermer</button>` : ''}<button class="btn open-btn" data-act="voir-reponse" data-id="${p.id}">Voir la réponse</button>`;
     } else if (p.open) {
       // Profil ouvert en mode recours
       action = `<button class="btn" data-act="show" data-id="${p.id}">${ic('play')}Afficher</button><button class="btn" data-act="prefill-recours" data-id="${p.id}" title="Re-pré-remplir le texte">Pré-remplir</button><button class="btn open-btn" data-act="mark-recours-sent" data-id="${p.id}" title="Je viens de cliquer Envoyer sur Vinted">${ic('check')}Recours envoyé</button>`;
@@ -469,7 +473,7 @@ function rowProfile(p) {
   return `<tr class="${S.selected.has(p.id) ? 'sel' : ''}${p.banned ? ' banned-row' : ''}" data-row="${p.id}">
     <td><input type="checkbox" data-sel="${p.id}" ${S.selected.has(p.id) ? 'checked' : ''}></td>
     <td>${profileCell(p, true)}</td>
-    <td><div class="tags">${(p.tags || []).map((t, i) => `<span class="tag" title="Clic pour retirer" data-act="rm-tag" data-id="${p.id}" data-i="${i}">${esc(t)}</span>`).join('')}<span class="addtag" data-act="add-tag" data-id="${p.id}">+ Tag</span></div></td>
+    <td class="c-tags"><div class="tags">${(p.tags || []).map((t, i) => `<span class="tag" title="Clic pour retirer" data-act="rm-tag" data-id="${p.id}" data-i="${i}">${esc(t)}</span>`).join('')}<span class="addtag" data-act="add-tag" data-id="${p.id}">+ Tag</span></div></td>
     <td>${proxyCell(p)}</td>
     <td>${dotbCell}</td>
     <td>${statusBadge}</td>
@@ -1579,6 +1583,13 @@ const ACTIONS = {
   'new-profile': () => profileModal(null),
   'brave-import': () => braveImportModal(),
   'cookie-import': () => cookieImportModal(null),
+  'open-actifs': () => {
+    const ids = S.data.profiles.filter((p) => actif(p) && !p.open && !p.launching).sort((a, b) => a.num - b.num).map((p) => p.id);
+    if (!ids.length) return toast('Tous les comptes actifs sont déjà ouverts');
+    toast(`${ids.length} comptes actifs, un toutes les 20 s environ`, 'ok');
+    openProfiles(ids);
+  },
+  'stop-file': async () => { const n = await gb.invoke('profile:stopQueue'); toast(`Lancement arrêté, ${n} profil(s) pas ouvert(s)`, 'ok'); },
   'open-ready': async () => {
     const n = S.data.profiles.filter((p) => p.status === 'ready' && !p.open).length;
     if (!n) return toast('Aucun profil « Ready » fermé à lancer');

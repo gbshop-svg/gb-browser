@@ -520,3 +520,22 @@ th { white-space: nowrap; }
 .search input { min-width: 0; }
 .setrow .st b .pill { display: inline-flex; font-size: 11.5px; font-weight: 600; }
 .setrow .st .pill.green { color: var(--green); } .setrow .st .pill.orange { color: var(--orange); } .setrow .st .pill.red { color: var(--red); }
+
+/* ── Petites fenêtres (VPS à distance) : rien de coupé à droite ── */
+.pname { white-space: nowrap; }
+.pmeta { white-space: nowrap; }
+.table-scroll td:last-child, .table-scroll th:last-child { white-space: nowrap; }
+@media (max-width: 1300px) {
+  .page-head, .page-body { padding-left: 18px; padding-right: 18px; }
+  .c-tags { display: none; }
+  .sidebar { width: 212px; }
+  .table-scroll td, .table-scroll th { padding-left: 8px; padding-right: 8px; }
+  .page-head .actions .btn:not(.icon) { padding: 8px 11px; }
+  .pxy { max-width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .badge.red { white-space: normal; max-width: 150px; line-height: 1.3; }
+  .vchip { max-width: 120px; overflow: hidden; text-overflow: ellipsis; vertical-align: middle; }
+}
+/* La colonne des boutons reste collée à droite, même si le reste défile */
+tr[data-row] > td:last-child { position: sticky; right: 0; background: var(--panel); }
+tr[data-row]:hover > td:last-child { background: var(--hover); }
+tr[data-row].sel > td:last-child { background: var(--tint); }

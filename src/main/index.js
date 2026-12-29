@@ -238,6 +238,7 @@ function publicState({ withLogs = true } = {}) {
     morningRunning,
     lot: lot && { on: lot.on, geste: lot.geste, label: lot.label, total: lot.total, n: lot.n, now: lot.now, bad: lot.bad },
     repairs: repair.last,
+    file: [...openQueue],
     dotbInstalling,
     dotbActivity: store.dotbActivity || {},
     dotbOverview: store.dotbOverview || null,
@@ -3994,21 +3995,34 @@ const PROFILE_FIELDS = ['name', 'notes', 'tags', 'group', 'status', 'proxy', 'do
 // Ouverture en série, partagée par l'interface, l'icône près de l'horloge et Discord.
 // Fermer un profil qui attend son tour l'enlève aussi de la file.
 const openQueue = new Set();
+const ramPleine = () => os.freemem() / os.totalmem() < 0.08;
 async function openMany(ids, opts = {}) {
   const todo = ids.filter((id) => !openQueue.has(id)), errors = [];
   todo.forEach((id) => openQueue.add(id));
-  let first = true;
+  broadcast();
+  let first = true, ouverts = 0;
   try {
     for (const id of todo) {
       if (!openQueue.has(id)) continue;
       // 2.9.45 (Raphaël : « un petit délai au lancement des profils pour pas cramer le VPS ») : 20 s entre deux profils
       if (!first) { busyNote('Prochain profil dans 20 s…'); await sleep(20000); if (!openQueue.has(id)) continue; }
+      // RAM presque pleine : un profil de plus ferait ramer TOUS les autres. On libère, on attend un peu, puis on s'arrête là.
+      if (todo.length > 3 && ramPleine()) {
+        await purgeAll().catch(() => {});
+        for (let i = 0; i < 6 && ramPleine(); i++) await sleep(5000);
+        if (ramPleine()) {
+          const reste = todo.filter((x) => openQueue.has(x)).length;
+          const msg = `RAM presque pleine : ${ouverts} profil(s) lancé(s), ${reste} pas ouvert(s). Ferme-en quelques-uns ou passe à plus de RAM.`;
+          log(msg, 'warn'); notify('VPS saturé', msg); errors.push(msg);
+          break;
+        }
+      }
       first = false;
       openQueue.delete(id);
       const r = await openProfile(id, opts);
-      if (!r.ok) errors.push(r.error);
+      if (r.ok) ouverts++; else errors.push(r.error);
     }
-  } finally { todo.forEach((id) => openQueue.delete(id)); }
+  } finally { todo.forEach((id) => openQueue.delete(id)); broadcast(); }
   return { ok: errors.length === 0, errors };
 }
 async function closeMany(ids) {
@@ -4397,6 +4411,7 @@ function setupIPC() {
     if (ids.length) log(`Lancer READY : ${ids.length} profil(s)`, 'info');
     return { ok: errors.length === 0, count: ids.length, errors };
   });
+  handle('profile:stopQueue', () => { const n = openQueue.size; openQueue.clear(); broadcast(); if (n) log(`Lancement arrêté : ${n} profil(s) retiré(s) de la file`, 'info'); return n; });
   handle('profile:close', (ids) => closeMany(ids));
 
   // ── 2.9.90 : ban à vie + recours (actions UI) ──
