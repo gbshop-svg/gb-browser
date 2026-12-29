@@ -23,6 +23,7 @@ jobs:
       - run: node test/recours.js
       - run: node test/menage.js
       - run: node test/ram.js
+      - run: node test/soins.js
       - run: node test/defender.js
       - name: Secrets lisibles après le changement de moteur
         shell: bash

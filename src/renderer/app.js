@@ -341,7 +341,7 @@ function pageProfiles() {
       <button class="btn" data-act="new-profile">${ic('plus')}Nouveau profil</button>
       ${file ? `<button class="btn primary" data-act="stop-file">${ic('square')}Arrêter le lancement (${file})</button>` : `<button class="btn primary" data-act="open-actifs" ${aLancer.length ? '' : 'disabled'}>${ic('play')}${aLancer.length ? `Lancer les actifs (${aLancer.length})` : 'Actifs tous ouverts'}</button>`}`)}
   <div class="page-body">
-    ${lotBar()}${oubliesBar()}
+    ${lotBar()}${autosBar()}${oubliesBar()}
     ${ps.length ? parc(ps, openN, linked, onlineLinked, lastAt) : ''}
     ${(() => {
       // 2.9.90 : bandeau d'alerte « X recours à faire » en haut de l'accueil s'il y a des profils bannis sans recours envoyé.
@@ -420,6 +420,10 @@ function lotBar() {
   return `<div class="card lot raté">${ic('alert')}<b>${esc(l.label)} : ${l.bad.length} profil${l.bad.length > 1 ? 's' : ''} sur ${l.total} n’${l.bad.length > 1 ? 'ont' : 'a'} pas répondu</b><span class="muted">${l.bad.map(esc).join(', ')}</span><button class="btn sm" data-act="lot-vu">OK</button></div>`;
 }
 
+function autosBar() {
+  const m = S.data.autosBad || {}, l = Object.keys(m).map(prof).filter((p) => p && p.open); if (!l.length) return '';
+  return `<div class="card lot">${ic('alert')}<b>Automatisations arrêtées</b><span class="muted" style="min-width:0">${l.map((p) => `${pcode(p.num)} ${esc(p.name)} : ${esc(m[p.id])}`).join(' · ')}</span><button class="btn sm" data-act="autos-relancer">Relancer</button><button class="btn sm ghost" style="margin-left:0" data-act="autos-voulu" title="GB ne surveillera plus ces automatisations sur ces comptes">C’est voulu</button></div>`;
+}
 function oubliesBar() {
   const l = (S.data.oublies || []).map(prof).filter((p) => p && p.open); if (!l.length) return '';
   const go = l.reduce((a, p) => a + ((S.data.ramP || {})[p.id] || 0), 0);
@@ -1613,6 +1617,8 @@ const ACTIONS = {
   'bulk-gestes': (el) => { const ids = [...S.selected]; openMenu(el, [{ header: `${ids.length} profil(s)` }, { label: 'Recharger Vinted', icon: 'refresh', run: () => runLot('vinted', ids) }, { label: 'Relancer DotB', icon: 'bolt', run: () => runLot('dotb', ids) }, { label: 'Libérer la RAM', icon: 'cpu', run: () => runLot('ram', ids) }]); },
   case: (el) => { const p = prof(el.dataset.id); if (!p) return; if (p.banned) return ACTIONS['filter-banned'](); if (p.open) return ACTIONS.show(el); if (!p.launching) openProfiles([p.id]); },
   'oublies-fermer': async () => { const ids = [...(S.data.oublies || [])]; await gb.invoke('profile:close', ids); toast(`${ids.length} profil(s) fermé(s)`, 'ok'); },
+  'autos-relancer': async () => { toast('Relance de DotB…'); await gb.invoke('autos:relancer'); toast('DotB relancé, nouvel état dans 1 minute', 'ok'); },
+  'autos-voulu': () => gb.invoke('autos:voulu'),
   'oublies-garder': () => gb.invoke('oublies:garder'),
   'lot-stop': () => gb.invoke('lot:stop'),
   'lot-vu': () => { const l = S.data.lot; S.lotVu = l.label + l.total + l.bad.join(); render(); },

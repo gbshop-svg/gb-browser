@@ -15,6 +15,7 @@ const { CDP } = require('./cdp');
 const warm = require('./warm');
 const FP = require('./fingerprint');
 const { Guardian } = require('./guardian');
+const soins = require('./soins');
 const dotbauto = require('./dotbauto');
 const winicon = require('./winicon');
 const optimize = require('./optimize');
@@ -241,6 +242,7 @@ function publicState({ withLogs = true } = {}) {
     repairs: repair.last,
     file: [...openQueue],
     ramP: ramCache.data,
+    autosBad: Object.fromEntries(Object.entries(autosBad).filter(([id]) => openSet.has(id)).map(([id, l]) => [id, autosDe(l)])),
     oublies: oublies.filter((id) => openSet.has(id)),
     dotbInstalling,
     dotbActivity: store.dotbActivity || {},
@@ -2904,6 +2906,10 @@ function recoursTriggeredPayload() {
 // ── Liaison automatique profil ↔ compte DotB : même pseudo Vinted (ou nom du profil = pseudo) ──
 let dotbAccountsCache = [];
 function autoLinkDotb() {
+  for (const { id, compte } of soins.mauvaisLiens(store.profiles, dotbAccountsCache)) {
+    const p = findProfile(id); log(`${pcode(p)} ${p.name} : était relié au compte DotB « ${p.dotbAccountLabel || p.dotbAccountId} », corrigé en « ${compte.login} »`, 'warn');
+    p.dotbAccountId = String(compte.id); p.dotbAccountLabel = compte.login; save();
+  }
   const norm = (x) => String(x || '').trim().toLowerCase();
   let n = 0;
   for (const a of dotbAccountsCache) {
@@ -2963,6 +2969,59 @@ async function dotbAutoHeal(prof, on, label) {
   } finally { dotbHealBusy = false; }
 }
 
+// ── Automatisations DotB arrêtées ou en pause alors que le pont marche : relance, puis réouverture du profil, puis alerte ──
+const autosSoin = new Map(); let autosBad = {}, autosGeneral = false;
+const autosDe = (l) => l.map((k) => soins.AUTOS[k]).join(', ');
+async function rouvrirProfil(id) { await closeProfile(id, { quiet: true, keepInList: true }).catch(() => {}); await sleep(5000); return openProfile(id, {}).catch(() => {}); }
+async function soignerAutos(list) {
+  const bad = {}, vus = [];
+  for (const p of store.profiles) {
+    if (!p.dotbAuto || p.banned || p.sourcing || !openSet.has(p.id) || launching.has(p.id) || noDotbSessions.has(p.id)) continue;
+    if (!p.dotbStartedAt || Date.now() - Date.parse(p.dotbStartedAt) < 5 * 60e3) continue; // vient de démarrer
+    const a = list.find((x) => String(x.id) === String(p.dotbAccountId)); if (!a || !a.bridge || !a.bridge.connected) continue;
+    if (p.autosVoulu && p.autosVoulu.length) { const v = p.autosVoulu.filter((k) => (a.bridge.automations || []).every((x) => x.key !== k || x.state !== 'running')); if (v.length !== p.autosVoulu.length) { p.autosVoulu = v; save(); } } // remise en marche à la main : de nouveau surveillée
+    vus.push(p); const m = soins.manquantes(a.bridge, { prudence: prudenceActive(p), voulu: p.autosVoulu || [] }); if (m.length) bad[p.id] = m;
+  }
+  autosBad = bad; broadcast();
+  const n = Object.keys(bad).length;
+  // DotB fait sa pause nocturne jusqu'à 7 h : avant 8 h, « en pause » est normal. Plus de la moitié d'un coup : ça vient de DotB.
+  autosGeneral = n >= 4 && n * 2 > vus.length;
+  if (parisNow().h < 8 || autosGeneral || store.settings.autoRepair === false) return;
+  for (const p of vus) {
+    const s = autosSoin.get(p.id) || {}; autosSoin.set(p.id, s);
+    if (bad[p.id] && (busy.has(p.id) || dotbHealBusy)) continue;
+    const avant = s.etape, e = soins.suite(s, !!bad[p.id], Date.now());
+    if (!bad[p.id]) { if (avant) { log(`${pcode(p)} : automatisations DotB de nouveau actives`, 'success'); repair.note(p, 'Automatisations DotB relancées', true); } continue; }
+    if (!e) continue;
+    const quoi = autosDe(bad[p.id]);
+    if (e === 'prevenir') { repair.note(p, `Toujours arrêté : ${quoi}`, false); notify('Automatisation arrêtée', `${pcode(p)} ${p.name} : ${quoi}. Relancé puis rouvert, sans succès. Regarde la page DotB de ce profil.`); continue; }
+    dotbHealBusy = true;
+    try {
+      log(`${pcode(p)} : ${quoi} arrêté → ${e === 'relancer' ? 'je relance DotB' : 'je ferme et rouvre le profil'}`, 'warn');
+      if (e === 'relancer') await runDotbAuto(p.id, { quiet: true }).catch(() => {}); else await rouvrirProfil(p.id);
+    } finally { dotbHealBusy = false; }
+  }
+}
+
+// ── Compte Vinted déconnecté : confirmé une 2e fois, puis le profil est fermé et rouvert une fois. Jamais de mot de passe tapé. ──
+const vintedSoin = new Map();
+async function soignerVinted(id) {
+  const p = findProfile(id); if (!p || vintedSoin.get(id) === today()) return;
+  vintedSoin.set(id, today()); // une fois par jour et par compte
+  await sleep(60e3);
+  const perdu = () => p.vinted && p.vinted.logged === false;
+  for (let i = 0; i < 20 && busy.has(id); i++) await sleep(30e3);
+  if (!openSet.has(id) || p.banned || (nightOn() && inNight())) return;
+  await refreshVinted(id); if (!perdu()) return;
+  if (busy.has(id)) return direDeconnecte(p);
+  log(`${pcode(p)} : déconnecté de Vinted → je ferme et rouvre le profil`, 'warn');
+  await rouvrirProfil(id); await sleep(90e3);
+  await refreshVinted(id);
+  if (p.vinted && p.vinted.logged === true) { log(`${pcode(p)} : reconnecté à Vinted après réouverture`, 'success'); repair.note(p, 'Reconnecté à Vinted après réouverture', true); return; }
+  repair.note(p, 'Déconnecté de Vinted : à reconnecter à la main', false); direDeconnecte(p, true);
+}
+function direDeconnecte(p, tente) { notify('Compte Vinted déconnecté', `${pcode(p)} ${p.name}${p.vinted && p.vinted.login ? ' (' + p.vinted.login + ')' : ''} n’est plus connecté à Vinted.${tente ? ' Fermé puis rouvert, sans succès : reconnecte-toi dans ce profil.' : ''}`); }
+
 async function dotbWatch() {
   if (!store.settings.dotbToken) return;
   const acc = await dotbFetch('GET', '/accounts');
@@ -2988,6 +3047,7 @@ async function dotbWatch() {
       }
     }
   }
+  if (!acc.error && dotbAccountsCache.length) soignerAutos(dotbAccountsCache).catch((e) => log(`Automatisations : ${e.message}`, 'warn'));
   const since = lastOrderCheck;
   lastOrderCheck = new Date().toISOString();
   const ev = await dotbFetch('GET', `/events?type=order.created&since=${encodeURIComponent(since)}&limit=50`);
@@ -3116,7 +3176,10 @@ async function refreshVinted(id) {
     p.vinted = { logged: res.logged, login: res.login || (res.logged === null ? prev.login : '') || '', how: res.how, at: new Date().toISOString() };
     if (p.vinted.login && !p.dotbAccountId) setTimeout(() => autoLinkDotb(), 0);
     if (prev.logged !== p.vinted.logged || prev.login !== p.vinted.login) {
-      if (prev.logged === true && p.vinted.logged === false) notify('Compte Vinted déconnecté', `${pcode(p)} ${p.name}${prev.login ? ' (' + prev.login + ')' : ''} n’est plus connecté à Vinted.`);
+      if (prev.logged !== false && p.vinted.logged === false && (prev.login || p.dotbAccountId)) {
+        const soin = store.settings.autoRepair !== false && openSet.has(id) && !headlessIds.has(id) && !p.banned && !noDotbSessions.has(id) && vintedSoin.get(id) !== today() && !(nightOn() && inNight());
+        if (soin) soignerVinted(id).catch((e) => log(`${pcode(p)} : ${e.message}`, 'warn')); else if (prev.logged === true) direDeconnecte(p);
+      }
       save(); broadcast();
     }
     return p.vinted.logged;
@@ -4993,6 +5056,8 @@ function setupIPC() {
   handle('gb:push', () => gbPush(true));
 
   // Historique 24 h
+  handle('autos:relancer', async () => { for (const id of Object.keys(autosBad)) if (openSet.has(id) && !busy.has(id)) await runDotbAuto(id, { quiet: true }).catch(() => {}); setTimeout(() => dotbWatch().catch(() => {}), 60e3); return true; });
+  handle('autos:voulu', () => { for (const [id, l] of Object.entries(autosBad)) { const p = findProfile(id); if (p) p.autosVoulu = [...new Set([...(p.autosVoulu || []), ...l])]; } autosBad = {}; save(); broadcast(); return true; });
   handle('oublies:garder', () => { for (const id of oublies) { const v = immobile.get(id); if (v) v.garder = true; } oublies = []; broadcast(); return true; });
   handle('mur:shot', (id) => murShot(id));
   handle('mur:geste', async (id, geste) => { const p = findProfile(id); return p ? { ok: true, result: await doGeste(p, geste) } : { ok: false, error: 'Profil introuvable' }; });

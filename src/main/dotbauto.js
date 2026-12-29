@@ -158,6 +158,13 @@ async function startAutomations(cdp, { keys = ['likes', 'agent', 'orders', 'brid
         }
       }
     }
+    // En pause (DotB affiche « Reprendre » à côté de « Arrêter ») : avant, « Arrêter » suffisait à la croire active
+    const REP = `() => [...(${find}() || document.createElement('i')).querySelectorAll('button')].find((b) => /^(reprendre|resume)/i.test(b.innerText.trim()))`;
+    if (await h.eval(`!!(${REP})()`)) {
+      await h.clickEl(REP).catch(() => {});
+      results[card.key] = (await waitFor(h, `!(${REP})()`, 5000)) ? 'démarré' : 'en pause';
+      await sleep(800); continue;
+    }
     // 2) Bouton Démarrer (ou interrupteur)
     const state = await h.eval(`(() => {
       const c = ${find}(); if (!c) return 'introuvable';
