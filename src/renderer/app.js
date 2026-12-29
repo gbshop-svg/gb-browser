@@ -1600,7 +1600,7 @@ const ACTIONS = {
   'prefill-recours': async (el) => {
     const r = await gb.invoke('profile:prefillRecours', el.dataset.id);
     if (r && r.ok === false) toast(r.error || 'Pré-remplissage impossible', 'err');
-    else { const v = (r && r.result) || {}; toast(v.filled ? 'Texte rempli : relis tout avant d’envoyer' : v.deja ? 'Il y a déjà du texte : je n’y touche pas' : v.appealClicked ? 'Formulaire ouvert : reclique sur Pré-remplir s’il reste vide' : 'Formulaire pas trouvé : ouvre « Faire appel » dans le message de Vinted', v.filled || v.deja ? 'ok' : 'err'); }
+    else { const v = (r && r.result) || {}; toast(v.filled ? 'Texte rempli : relis tout avant d’envoyer' : v.deja ? 'Il y a déjà du texte : je n’y touche pas' : v.appealClicked ? 'J’ouvre « Faire appel », le texte arrive dans quelques secondes' : 'Formulaire pas trouvé : ouvre « Faire appel » dans le message de Vinted', v.filled || v.deja || v.appealClicked ? 'ok' : 'err'); }
   },
   'mark-recours-sent': async (el) => {
     const p = prof(el.dataset.id); if (!p) return;

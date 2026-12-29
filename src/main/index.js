@@ -768,7 +768,8 @@ async function runRecoursFlow(id) {
   }
   // 4) Pré-remplit (clique Faire appel, sélectionne le motif, colle le texte)
   await sleep(2000);
-  await prefillRecours(id).catch((e) => log(`${pcode(p)} : pré-remplissage impossible (${e.message}) — rédige à la main`, 'warn'));
+  const v = await prefillRecours(id).catch(() => null); // la page peut changer pendant le clic : le guet prend la suite
+  if (!v || !(v.filled || v.deja)) guetterRecours(id).catch(() => {});
 }
 
 /** Texte neutre : le blocage, sa date, et ce que Vinted doit expliquer. N'affirme rien sur les articles ni sur les outils utilisés. */
@@ -779,8 +780,10 @@ function texteRecours(p) {
   const compte = (p.vinted && p.vinted.login) || p.name, d = p.banDate && !Number.isNaN(Date.parse(p.banDate)) && p.banSource === 'saas' ? new Date(p.banDate).toLocaleDateString('fr-FR', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'Europe/Paris' }) : '';
   const motif = p.banSource === 'saas' && p.banReason ? ` Le motif indiqué est : « ${p.banReason} ».` : '';
   return ['Bonjour,', `Je conteste le blocage définitif de mon compte ${compte}${d ? `, notifié le ${d}` : ''}.${motif}`,
-    'Je vous demande de m’indiquer les annonces et les faits précis retenus, ainsi que la règle appliquée, comme le prévoit l’article 17 du règlement européen sur les services numériques (UE 2022/2065).',
-    'Je vous demande aussi que cette décision soit réexaminée par une personne, comme le prévoit l’article 20, et que mon compte soit rétabli si rien ne justifie son blocage.', 'Merci pour votre réponse.'].join('\n\n');
+    'Je vous demande de réexaminer cette décision et de rétablir mon compte si aucun contenu illicite ni aucune infraction précise n’est établi.',
+    'Le règlement européen sur les services numériques (UE 2022/2065) vous oblige à justifier votre décision. L’article 17 prévoit un exposé des motifs clair et spécifique. Merci donc de m’indiquer : les annonces concernées, les faits et circonstances retenus, la clause de vos conditions ou la loi appliquée, et si des moyens automatisés ont été utilisés pour détecter ou décider.',
+    'L’article 14 vous impose d’appliquer vos restrictions de manière diligente, objective et proportionnée. L’article 20 impose que ma réclamation soit traitée de manière non arbitraire, et pas uniquement par des moyens automatisés. Sans faits précis ni preuves, un blocage définitif me paraît arbitraire et disproportionné.',
+    'Je demande que mon dossier soit examiné par une personne et que la réponse soit motivée. À défaut, je me réserve la possibilité de saisir un organe de règlement extrajudiciaire des litiges, comme le prévoit l’article 21.', 'Merci pour votre réponse.'].join('\n\n');
 }
 const PAGE_RECOURS = /vinted\.[a-z.]+\/dsa\/notice_appeal/i;
 /** L'utilisateur clique lui-même « Faire appel » : dès que le formulaire s'ouvre (10 min max), le texte s'y met. */
@@ -4364,7 +4367,11 @@ function setupIPC() {
 
   // profile:prefillRecours → relancer le pré-remplissage (utile si l'utilisateur a navigué vers le formulaire après l'ouverture)
   handle('profile:prefillRecours', async (id) => {
-    try { const v = await prefillRecours(id); return { ok: true, result: v }; }
+    try {
+      const v = await prefillRecours(id).catch((e) => { if (/fermé|Aucun onglet|introuvable/.test(e.message)) throw e; return { appealClicked: true }; }); // clic → la page change : le guet remplit
+      if (!v || !(v.filled || v.deja)) guetterRecours(id).catch(() => {});
+      return { ok: true, result: v };
+    }
     catch (e) { return { ok: false, error: e.message }; }
   });
 
