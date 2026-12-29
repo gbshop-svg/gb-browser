@@ -506,10 +506,10 @@ th { white-space: nowrap; }
 .lot .btn { margin-left: auto; } .lot.raté > svg { color: var(--red); }
 
 .mur { display: grid; grid-template-columns: repeat(auto-fill, minmax(236px, 1fr)); gap: 16px 14px; }
-.ecran .vue { display: block; position: relative; width: 100%; aspect-ratio: 16 / 10; padding: 0; border: 1px solid var(--border-2); border-radius: 6px; overflow: hidden; background: var(--panel-2); cursor: pointer; color: var(--text-3); }
+.ecran .vue { display: block; position: relative; width: 100%; aspect-ratio: 16 / 9; padding: 0; border: 1px solid var(--border-2); border-radius: 6px; overflow: hidden; background: var(--panel-2); cursor: pointer; color: var(--text-3); }
 .ecran .vue:hover { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent); }
 .ecran.souci .vue { border-color: var(--red); box-shadow: 0 0 0 1px var(--red); }
-.ecran img { width: 100%; height: 100%; object-fit: cover; object-position: top; display: block; }
+.ecran img { width: 100%; height: 100%; object-fit: cover; object-position: left top; display: block; }
 .ecran em { position: absolute; left: 0; right: 0; bottom: 0; display: flex; gap: 8px; align-items: center; padding: 6px 10px; font-style: normal; font-size: 12px; background: var(--panel); color: var(--text); }
 .ep { display: flex; align-items: center; gap: 9px; padding: 7px 0 0 2px; }
 .ep > b { font-size: 17px; font-weight: 650; min-width: 22px; }
