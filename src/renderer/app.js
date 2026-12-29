@@ -30,6 +30,8 @@ const P = {
   globe: '<circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>',
   bolt: '<path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/>',
   puzzle: '<path d="M19.4 14.6a2 2 0 1 0 0-3.2V7a1 1 0 0 0-1-1h-4.4a2 2 0 1 0-3.2 0H6.4a1 1 0 0 0-1 1v4.4a2 2 0 1 1 0 3.2V19a1 1 0 0 0 1 1h4.4a2 2 0 1 1 3.2 0h4.4a1 1 0 0 0 1-1z"/>',
+  power: '<path d="M12 3v9M18.4 6.6a9 9 0 1 1-12.8 0"/>',
+  grid: '<rect x="3" y="4" width="8" height="7" rx="1"/><rect x="13" y="4" width="8" height="7" rx="1"/><rect x="3" y="13" width="8" height="7" rx="1"/><rect x="13" y="13" width="8" height="7" rx="1"/>',
   list: '<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>',
   gear: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
   download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/>',
@@ -75,7 +77,6 @@ const STATUSES = [
   { k: 'dead', label: 'DEAD', color: '#9ca3af' },
 ];
 const statusOf = (k) => STATUSES.find((s) => s.k === k);
-const AV_COLORS = ['#6366f1', '#06b6d4', '#f59e0b', '#ec4899', '#8b5cf6', '#3b82f6', '#10b981', '#ef4444', '#14b8a6', '#f97316', '#84cc16', '#a855f7'];
 
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
@@ -209,6 +210,7 @@ function render() {
   document.body.classList.toggle('light', isLight(d));
   $$('.nav-item').forEach((a) => a.classList.toggle('active', a.dataset.page === S.page));
   $('#nc-profiles').textContent = d.profiles.length;
+  $('#nc-mur').textContent = d.profiles.filter((p) => p.open).length;
   $('#nc-proxies').textContent = d.profiles.filter((p) => p.px).length;
   $('#nc-ext').textContent = d.extensions.filter((e) => e.enabled).length;
   $('#nc-acc').textContent = (d.accounts || []).filter((a) => !a.addedProfileId).length;
@@ -224,7 +226,7 @@ function render() {
   $('#st-browser').textContent = d.browser ? `${d.browser.name} trouvé` : `${engineLabel} introuvable`;
   $('#st-browser').title = d.browser ? d.browser.path : '';
   $('#sd-browser').className = 'sdot ' + (d.browser ? 'ok' : 'err');
-  $('#version').textContent = `v${d.version} · GB Browser`;
+  $('#version').textContent = `Version ${d.version}`;
   const u = d.update || {};
   $('#update-box').innerHTML = u.status === 'ready'
     ? `<button class="btn sm primary" style="width:100%" data-act="update-install">${ic('download')}Installer la v${esc(u.version)}</button>`
@@ -241,6 +243,7 @@ function render() {
     extensions: pageExtensions, journal: pageJournal, settings: pageSettings,
     health: pageHealth, accounts: pageAccounts,
     sync: window.pageSync || pageProfiles, // 22/12 : page Synchronisation (sync-ui.js)
+    mur: window.pageMur || pageProfiles, // écrans des profils ouverts (mur-ui.js)
     optim: window.pageOptim || pageProfiles, // page Optimisation (optim-ui.js)
   }[S.page] || pageProfiles)());
 
@@ -266,7 +269,7 @@ function head(title, sub, actions = '') {
 
 function avatar(p) {
   if (p.sourcing) return `<div class="avatar avatar-src" title="Profil Sourcing SHEIN (nuit 00h–07h)"><img src="sourcing.png" alt="">${p.open ? '<span class="on"></span>' : ''}</div>`;
-  return `<div class="avatar" style="background:${AV_COLORS[(p.num - 1) % AV_COLORS.length]}">${p.num}${p.open ? '<span class="on"></span>' : ''}</div>`;
+  return `<div class="avatar${p.open ? ' is-open' : ''}" title="${p.open ? 'Ouvert' : 'Fermé'}">${p.num}</div>`;
 }
 const VINTED_ICON = 'https://www.vinted.fr/favicon.ico';
 let vintedIconOk = true;
@@ -280,20 +283,20 @@ function vintedChip(p) {
   if (!v) return `<span class="vchip" title="Pas encore vérifié — ouvre le profil ou ⋯ › Vérifier la connexion Vinted">${img}?</span>`;
   if (v.logged === true) return `<span class="vchip on" title="Connecté à Vinted (vérifié auprès de Vinted à ${timeFr(v.at)})">${img}${esc(v.login || 'Connecté')}</span>`;
   if (v.logged === false) return `<span class="vchip off" title="Vinted dit : non connecté (vérifié à ${timeFr(v.at)})">${img}Déconnecté</span>`;
-  return `<span class="vchip" style="color:#fbbf24;border-color:rgba(245,158,11,.35)" title="Un cookie de session existe, mais Vinted ne l’a pas encore confirmé : ouvre le profil">${img}À confirmer</span>`;
+  return `<span class="vchip" style="color:var(--orange);border-color:rgba(245,158,11,.35)" title="Un cookie de session existe, mais Vinted ne l’a pas encore confirmé : ouvre le profil">${img}À confirmer</span>`;
 }
 function planDay(p) { return p.warmPlan ? Math.floor((Date.now() - Date.parse(p.warmPlan.start)) / 864e5) + 1 : null; }
 function minis(p) {
   const out = [];
-  if (p.keepAlive) out.push('<span class="mini b" title="Relancé automatiquement s’il plante">RELANCE</span>');
-  if (p.dotbAuto) out.push('<span class="mini g" title="Automatisations DotB démarrées à chaque ouverture">DOTB AUTO</span>');
+  if (p.keepAlive) out.push('<span class="mini b" title="Relancé automatiquement s’il plante">Relance</span>');
+  if (p.dotbAuto) out.push('<span class="mini g" title="Automatisations DotB démarrées à chaque ouverture">DotB auto</span>');
   const d = planDay(p);
-  if (d && d <= 7) out.push(`<span class="mini o" title="Plan de chauffe 7 jours">CHAUFFE J${d}/7</span>`);
-  else if (p.autoWarm) out.push('<span class="mini o" title="Warm automatique chaque jour">WARM AUTO</span>');
+  if (d && d <= 7) out.push(`<span class="mini o" title="Plan de chauffe 7 jours">Chauffe J${d}/7</span>`);
+  else if (p.autoWarm) out.push('<span class="mini o" title="Warm automatique chaque jour">Warm auto</span>');
   return out.length ? `<span class="minis">${out.join('')}</span>` : '';
 }
 function profileCell(p, withVinted = false) {
-  return `<div class="pcell">${avatar(p)}<div><div class="pname">${esc(p.name)}${p.sourcing ? '<span class="src-chip">Sourcing · nuit</span>' : (withVinted ? vintedChip(p) : '')}</div><div class="pmeta">${pcode(p.num)} · :${p.port}${withVinted ? minis(p) : ''}</div></div></div>`;
+  return `<div class="pcell">${avatar(p)}<div><div class="pname">${esc(p.name)}${p.sourcing ? '<span class="src-chip">Sourcing · nuit</span>' : (withVinted ? vintedChip(p) : '')}</div><div class="pmeta" title="Port ${p.port}">${pcode(p.num)}${withVinted ? minis(p) : ''}</div></div></div>`;
 }
 
 // ── Page Profils ─────────────────────────────────────
@@ -324,26 +327,13 @@ function pageProfiles() {
     .concat(bannedN ? [{ k: 'banned', label: 'Bannis', n: bannedN, color: '#ef4444' }] : [])
     .concat(STATUSES.map((s) => ({ k: s.k, label: s.label, color: s.color, n: ps.filter((p) => p.status === s.k).length })));
 
-  const strip = d.settings.hasDotbToken
-    ? `<span class="live ${dotbError() ? '' : 'ok'}"></span><b>DotB</b><b>${onlineLinked} profil(s) en ligne</b>
-       <span class="muted">·</span><span class="muted">${linked} lié(s) sur ${ps.length}</span>
-       <span class="muted">·</span><span class="muted">${dotbError() ? esc(dotbError()) : lastAt ? `dernière synchro ${timeFr(lastAt)}` : 'connexion…'}</span>`
-    : `<span class="live"></span><b>DotB</b><span class="muted">non configuré — ajoute ton token API pour voir l’état de tes comptes</span>`;
-
   return `${head('Profils', `${ps.length} profils · ${openN} ouvert(s)`, `
-      <button class="btn" data-act="brave-import">${ic('download')}Importer Brave / Scalency</button>
-      <button class="btn" data-act="cookie-import">${ic('upload')}Importer des connexions</button>
+      <button class="btn" data-act="import-menu">${ic('download')}Importer</button>
       <button class="btn" data-act="open-ready">${ic('play')}Lancer READY</button>
       <button class="btn primary" data-act="new-profile">${ic('plus')}Nouveau profil</button>`)}
   <div class="page-body">
-    <div class="card strip">${strip}<span class="right" data-go="dotb">Réglages ›</span></div>
-    <div class="card stats">
-      ${stat('users', '#64748b', ps.length, 'Profils au total')}
-      ${stat('monitor', '#06b6d4', openN, 'Ouverts maintenant')}
-      ${stat('check', '#22c55e', ps.filter((p) => p.status === 'ready').length, 'Prêts (Ready)')}
-      ${stat('globe', '#64748b', ps.filter((p) => p.px).length, 'Proxies configurés', `<small> · ${ps.filter((p) => p.proxyTest && p.proxyTest.ok).length} OK</small>`)}
-      ${stat('bolt', '#f59e0b', `${linked}/${ps.length}`, 'Liés à DotB')}
-    </div>
+    ${lotBar()}
+    ${ps.length ? parc(ps, openN, linked, onlineLinked, lastAt) : ''}
     ${(() => {
       // 2.9.90 : bandeau d'alerte « X recours à faire » en haut de l'accueil s'il y a des profils bannis sans recours envoyé.
       // Cliquable → filtre la liste sur les comptes bannis.
@@ -353,15 +343,15 @@ function pageProfiles() {
       const parts = [];
       if (recoursPending.length) parts.push(`<b>${recoursPending.length}</b> recours à envoyer`);
       if (recoursSent) parts.push(`<b>${recoursSent}</b> recours en attente`);
-      return `<div class="card recours-banner" data-act="filter-banned" style="cursor:pointer;background:#fef2f2;border:1px solid #fecaca;color:#991b1b;padding:14px 18px;display:flex;align-items:center;gap:12px">
-        <span style="font-size:20px">⛔</span>
+      return `<div class="card recours-banner" data-act="filter-banned" >
+        ${ic('alert')}
         <div style="flex:1"><b>Comptes bannis à vie</b> · ${parts.join(' · ')}</div>
         <span style="font-size:13px;opacity:.8">Clic pour voir ›</span>
       </div>`;
     })()}
     <div class="card table-card" style="flex:1;min-height:300px">
       <div class="toolbar">
-        ${chips.map((c) => `<span class="chip ${S.filter === c.k ? 'active' : ''}" data-filter="${c.k}">${c.color ? `<span class="cd" style="background:${c.color}"></span>` : ''}${c.label} <span class="n">${c.n}</span></span>`).join('')}
+        ${chips.filter((c) => c.n || c.k === 'all' || c.k === S.filter).map((c) => `<span class="chip ${S.filter === c.k ? 'active' : ''}" data-filter="${c.k}">${c.color ? `<span class="cd" style="background:${c.color}"></span>` : ''}${c.label} <span class="n">${c.n}</span></span>`).join('')}
         <div class="search">${ic('search')}<input id="search" placeholder="Rechercher nom, note, IP…" value="${esc(S.search)}"><span class="kbd">Ctrl F</span></div>
       </div>
       ${groupBar(ps)}
@@ -369,6 +359,7 @@ function pageProfiles() {
         <span class="n">${S.selected.size} sélectionné(s)</span>
         <button class="btn sm" data-act="bulk-open">${ic('play')}Ouvrir</button>
         <button class="btn sm" data-act="bulk-close">${ic('square')}Fermer</button>
+        <button class="btn sm" data-act="bulk-gestes">${ic('refresh')}Relancer</button>
         <button class="btn sm" data-act="bulk-group">${ic('folder')}Groupe</button>
         <button class="btn sm" data-act="bulk-status">${ic('tag')}Statut</button>
         <button class="btn sm" data-act="bulk-warm">${ic('flame')}Warm</button>
@@ -381,7 +372,7 @@ function pageProfiles() {
           <div class="inline" style="justify-content:center"><button class="btn" data-act="brave-import">${ic('download')}Importer depuis Brave</button><button class="btn primary" data-act="new-profile">${ic('plus')}Nouveau profil</button></div></div>` : `
         <table><thead><tr>
           <th style="width:36px"><input type="checkbox" id="sel-all" ${allSel ? 'checked' : ''}></th>
-          <th>Profil ▲</th><th>Tags</th><th>Proxy</th><th>DotB</th><th>Statut</th><th style="text-align:right">Actions</th>
+          <th>Profil</th><th>Tags</th><th>Proxy</th><th>DotB</th><th>Statut</th><th style="text-align:right">Actions</th>
         </tr></thead><tbody>${list.map(rowProfile).join('')}</tbody></table>
         ${list.length === 0 ? '<div class="empty">Aucun profil ne correspond.</div>' : ''}`}
       </div>
@@ -390,14 +381,44 @@ function pageProfiles() {
   </div>`;
 }
 
+// Le parc : une case par profil. Pleine = ouvert, contour = fermé, rouge = à regarder.
+function souci(p) {
+  if (p.banned) return '';
+  if (p.vinted && p.vinted.logged === false && !p.sourcing) return 'déconnecté de Vinted';
+  if (p.px && p.proxyTest && !p.proxyTest.ok) return 'proxy hors ligne';
+  if (p.open && p.dotbAuto && dotbAccounts() && p.dotbAccountId && dotbStateOf(p).cls === 'red') return 'DotB hors ligne';
+  return '';
+}
+function parc(ps, openN, linked, onlineLinked, lastAt) {
+  const l = [...ps].sort((a, b) => a.num - b.num), bad = l.filter(souci), px = ps.filter((p) => p.px), wait = l.filter((p) => p.launching && !p.open).length;
+  const dotb = !S.data.settings.hasDotbToken ? 'DotB pas encore configuré' : dotbError() ? `DotB : ${esc(dotbError())}` : `DotB : ${onlineLinked} en ligne sur ${linked}`;
+  return `<div class="card parc">
+    <div class="parc-h"><h2>${openN} ouvert${openN > 1 ? 's' : ''} sur ${ps.length}</h2>
+      ${wait ? `<span><span class="spin"></span>${wait} en lancement</span>` : ''}
+      ${bad.length ? `<span class="bad">${bad.length} à regarder</span>` : ''}
+      <span class="lk" data-go="dotb" title="${lastAt ? `Dernière synchro ${timeFr(lastAt)}` : ''}">${dotb}</span>
+      ${px.length ? `<span class="lk" data-go="proxies">Proxies : ${px.filter((p) => p.proxyTest && p.proxyTest.ok).length} en ligne sur ${px.length}</span>` : ''}
+      <button class="btn sm" data-go="mur">${ic('grid')}Voir les écrans</button></div>
+    <div class="cases">${l.map((p) => { const s = souci(p), st = p.banned ? 'banni' : p.launching && !p.open ? 'lance' : p.open ? 'ouvert' : 'ferme';
+      const etat = { banni: 'banni', lance: 'lancement en cours', ouvert: 'ouvert, clique pour l’afficher', ferme: 'fermé, clique pour l’ouvrir' }[st];
+      return `<button class="case ${st}${s ? ' souci' : ''}" data-act="case" data-id="${p.id}" title="${esc(p.name)} : ${etat}${s ? ` (${s})` : ''}">${p.num}</button>`; }).join('')}</div>
+  </div>`;
+}
+/** Avancement d'un geste groupé, visible sur Profils et sur le Mur. */
+function lotBar() {
+  const l = S.data.lot; if (!l || (!l.on && (!l.bad.length || S.lotVu === l.label + l.total + l.bad.join()))) return '';
+  if (l.on) return `<div class="card lot"><span class="spin"></span><b>${esc(l.label)}</b><span class="muted">${l.n} sur ${l.total}${l.now ? `, en cours : ${esc(l.now)}` : ''}</span><i><u style="width:${Math.round(100 * l.n / l.total)}%"></u></i><button class="btn sm" data-act="lot-stop">Arrêter</button></div>`;
+  return `<div class="card lot raté">${ic('alert')}<b>${esc(l.label)} : ${l.bad.length} profil${l.bad.length > 1 ? 's' : ''} sur ${l.total} n’${l.bad.length > 1 ? 'ont' : 'a'} pas répondu</b><span class="muted">${l.bad.map(esc).join(', ')}</span><button class="btn sm" data-act="lot-vu">OK</button></div>`;
+}
+
 function stat(icon, color, v, l, extra = '') {
-  return `<div class="stat"><div class="si" style="background:${color}22;color:${color}">${ic(icon)}</div><div><div class="v">${v}${extra}</div><div class="l">${l}</div></div></div>`;
+  return `<div class="stat"><div class="si">${ic(icon)}</div><div><div class="v">${v}${extra}</div><div class="l">${l}</div></div></div>`;
 }
 
 function proxyCell(p) {
   if (!p.px) return `<div class="pxy-none">Sans proxy</div><div class="pxy-sub">IP réelle du PC</div>`;
   const t = p.proxyTest;
-  const sub = t ? (t.ok ? `${esc(t.ip)} · ${esc(t.countryCode || '')}` : '<span style="color:#f87171">hors ligne</span>') : 'non testé';
+  const sub = t ? (t.ok ? `${esc(t.ip)} · ${esc(t.countryCode || '')}` : '<span style="color:var(--red)">hors ligne</span>') : 'non testé';
   return `<div class="pxy">${esc(p.px.label)}</div><div class="pxy-sub">${sub}</div>`;
 }
 
@@ -423,7 +444,7 @@ function rowProfile(p) {
     action = p.launching && !p.open
       ? `<button class="btn wait-btn" disabled><span class="spin"></span>Lancement…</button>`
       : p.open
-        ? `<button class="btn" data-act="show" data-id="${p.id}" title="Mettre la fenêtre du profil devant">${ic('play')}Afficher</button><button class="btn close-btn" data-act="close" data-id="${p.id}">${ic('square')}Fermer</button>`
+        ? `<button class="btn" data-act="show" data-id="${p.id}" title="Mettre la fenêtre du profil devant">${ic('monitor')}Afficher</button><button class="btn close-btn" data-act="close" data-id="${p.id}">Fermer</button>`
         : `<button class="btn open-btn" data-act="open" data-id="${p.id}">${ic('play')}Ouvrir</button>`;
   }
   // Badge statut : en mode banni, remplace par un badge rouge « BANNI À VIE » (+ sous-statut recours)
@@ -436,7 +457,7 @@ function rowProfile(p) {
       : p.recoursStatus === 'accepted' ? 'recours accepté'
       : triggered ? 'recours lancé depuis le site'
       : 'recours à faire';
-    statusBadge = `<span class="badge red" title="${esc(p.banReason || 'Compte Vinted banni à vie')}" style="background:#fee2e2;color:#991b1b;border:1px solid #fecaca"><span class="bd" style="background:#ef4444"></span>⛔ BANNI · ${sub}</span>`;
+    statusBadge = `<span class="badge red" title="${esc(p.banReason || 'Compte Vinted banni à vie')}" >Banni, ${sub}</span>`;
   } else {
     statusBadge = `<span class="badge grey status-click" data-act="row-status" data-id="${p.id}">${st ? `<span class="bd" style="background:${st.color}"></span>${st.label}` : '—'}</span>`;
   }
@@ -479,11 +500,11 @@ async function loadRam() {
 }
 
 const LEVELS = {
-  critique: { label: 'Critique', color: '#ef4444', cls: 'red' },
-  fragile: { label: 'Fragile', color: '#f97316', cls: 'orange' },
-  surveiller: { label: 'À surveiller', color: '#f59e0b', cls: 'orange' },
-  solide: { label: 'Solide', color: '#22c55e', cls: 'green' },
-  ferme: { label: 'Fermé par Vinted', color: '#9ca3af', cls: '' },
+  critique: { label: 'Critique', color: 'var(--red)', cls: 'red' },
+  fragile: { label: 'Fragile', color: 'var(--orange)', cls: 'orange' },
+  surveiller: { label: 'À surveiller', color: 'var(--orange)', cls: 'orange' },
+  solide: { label: 'Solide', color: 'var(--green)', cls: 'green' },
+  ferme: { label: 'Fermé par Vinted', color: 'var(--text-3)', cls: '' },
 };
 const ORIGINS = { moi: 'Créé par moi', achete: 'Acheté', perso: 'Ancien compte perso', autre: 'Autre' };
 function ageOf(p) {
@@ -513,12 +534,12 @@ function morningCard() {
   const running = (S.morning && S.morning.running) || d.morningRunning;
   const mc = d.settings.morningCheck || {};
   return `<div class="card"><div class="card-head ${r && r.issues.length ? '' : 'nob'}">
-    <div class="hi" style="color:#60a5fa;background:rgba(59,130,246,.12)">${ic('clock')}</div>
+    <div class="hi" style="color:var(--info);background:rgba(59,130,246,.12)">${ic('clock')}</div>
     <div style="flex:1"><h3>Contrôle du matin ${r ? (r.issues.length ? `<span class="pill orange">${r.issues.length} point(s) à voir</span>` : '<span class="pill green">rien à signaler</span>') : ''}</h3>
       <div class="hs">${running ? `<span class="inline"><span class="spin"></span>Contrôle en cours${S.morning && S.morning.current ? ' · ' + esc(S.morning.current) : ''}…</span>`
         : r ? `Dernier contrôle ${new Date(r.at).toLocaleString('fr-FR', { weekday: 'long', hour: '2-digit', minute: '2-digit' })} : ${r.ok} compte(s) OK sur ${r.total}` : 'Pas encore de contrôle'} · ${mc.enabled !== false ? `chaque jour à ${mc.hour ?? 8} h` : 'automatique désactivé'}</div></div>
     <div class="ha"><button class="btn sm" data-act="morning-run" ${running ? 'disabled' : ''}>${ic('refresh')}Lancer maintenant</button></div></div>
-    ${r && r.issues.length ? `<div class="card-body" style="gap:6px">${r.issues.map((i) => `<div class="inline" style="font-size:12.5px"><span class="li" style="color:#fbbf24;width:14px">${ic('alert')}</span>${esc(i)}</div>`).join('')}</div>` : ''}
+    ${r && r.issues.length ? `<div class="card-body" style="gap:6px">${r.issues.map((i) => `<div class="inline" style="font-size:12.5px"><span class="li" style="color:var(--orange);width:14px">${ic('alert')}</span>${esc(i)}</div>`).join('')}</div>` : ''}
   </div>`;
 }
 
@@ -542,16 +563,16 @@ function pageHealthScore() {
     if (S.healthFilter !== 'all') return h.level === S.healthFilter;
     return true;
   }).filter((p) => !q || [p.name, pcode(p.num), p.vinted && p.vinted.login].join(' ').toLowerCase().includes(q)).sort((a, b) => H(a).score - H(b).score);
-  const tile = (k, label, n, sub, color) => `<div class="stat status-click" data-hfilter="${k}" style="flex-direction:column;align-items:flex-start;gap:2px;${S.healthFilter === k ? 'background:var(--hover)' : ''}"><div class="l">${label}</div><div class="v" style="color:${color}">${n}</div><div class="l">${sub}</div></div>`;
+  const tile = (k, label, n, sub, color) => `<div class="stat status-click" data-hfilter="${k}" style="flex-direction:column;align-items:flex-start;gap:2px;${S.healthFilter === k ? 'background:var(--hover)' : ''}"><div class="l">${label}</div><div class="v" style="color:${n ? color : 'var(--text-3)'}">${n}</div><div class="l">${sub}</div></div>`;
   const chips = [['all', 'Tous'], ['critique', 'Critiques'], ['fragile', 'Fragiles'], ['surveiller', 'À surveiller'], ['solide', 'Solides'], ['advised', 'Prudence conseillée'], ['prudence', 'En prudence'], ['ferme', 'Fermés']];
   return `
     <div class="card" style="display:grid;grid-template-columns:repeat(7,1fr)">
-      ${tile('solide', 'Solides', counts.solide, 'score 75 et plus', '#22c55e')}
-      ${tile('surveiller', 'À surveiller', counts.surveiller, '55 à 74', '#f59e0b')}
-      ${tile('fragile', 'Fragiles', counts.fragile, '35 à 54', '#f97316')}
-      ${tile('critique', 'Critiques', counts.critique, 'moins de 35', '#ef4444')}
-      ${tile('advised', 'Prudence conseillée', counts.advised, 'pas encore posée', '#ef4444')}
-      ${tile('prudence', 'Prudence en cours', counts.prudence, 'DotB en pause', '#f59e0b')}
+      ${tile('solide', 'Solides', counts.solide, 'score 75 et plus', 'var(--green)')}
+      ${tile('surveiller', 'À surveiller', counts.surveiller, '55 à 74', 'var(--orange)')}
+      ${tile('fragile', 'Fragiles', counts.fragile, '35 à 54', 'var(--orange)')}
+      ${tile('critique', 'Critiques', counts.critique, 'moins de 35', 'var(--red)')}
+      ${tile('advised', 'Prudence conseillée', counts.advised, 'pas encore posée', 'var(--red)')}
+      ${tile('prudence', 'Prudence en cours', counts.prudence, 'DotB en pause', 'var(--orange)')}
       ${tile('ferme', 'Fermés par Vinted', counts.ferme, 'comptes en fin de vie', '#9ca3af')}
     </div>
     <div class="card"><div class="setrow" style="border-top:none">
@@ -567,14 +588,13 @@ function pageHealthScore() {
         <div class="search">${ic('search')}<input id="health-search" placeholder="Chercher un compte" value="${esc(S.healthSearch)}"></div>
       </div>
       <div class="table-scroll">
-      <table><thead><tr><th>Compte</th><th>Score</th><th>Niveau</th><th>Facteur principal</th><th>Ancienneté</th><th>Origine</th><th>Restrictions (30 j)</th><th>Vues</th><th>Publiés auj.</th><th>Cookies</th><th>Prudence</th><th></th></tr></thead>
+      <table><thead><tr><th>Compte</th><th>Score</th><th>Niveau</th><th>Facteur principal</th><th>Ancienneté</th><th>Restrictions (30 j)</th><th>Vues</th><th>Publiés auj.</th><th>Cookies</th><th>Prudence</th><th></th></tr></thead>
       <tbody>${list.map((p) => { const h = H(p); const L = LEVELS[h.level]; return `<tr>
-        <td>${profileCell(p, true)}</td>
+        <td>${profileCell(p)}</td>
         <td><b style="font-size:17px;color:${L.color}">${h.score}</b></td>
         <td><span class="pill ${L.cls}"><span class="pd"></span>${L.label}</span></td>
         <td style="max-width:220px">${esc(h.main)}</td>
-        <td>${ageOf(p)}</td>
-        <td>${esc(ORIGINS[(p.sheet || {}).origin] || 'Inconnue')}</td>
+        <td>${ageOf(p)}<div class="pxy-sub">${esc(ORIGINS[(p.sheet || {}).origin] || 'Origine inconnue')}</div></td>
         <td>${restrSummary(p)}</td>
         <td>${p.vstats ? `${p.vstats.views} <span class="muted">sur ${p.vstats.items} annonce(s)</span>` : '<span class="muted">à l’ouverture</span>'}</td>
         <td>${p.pubToday == null ? '<span class="dash">—</span>' : p.pubToday}</td>
@@ -888,7 +908,7 @@ function pageDotb() {
       </div></div>
     </div></div>
     <div class="card"><div class="card-head nob">
-      <div class="hi" style="color:#fbbf24;background:rgba(245,158,11,.14)">${ic('users')}</div>
+      <div class="hi" style="color:var(--orange);background:rgba(245,158,11,.14)">${ic('users')}</div>
       <div style="flex:1"><h3>Connexion DotB dans les profils</h3><div class="hs">Connecte-toi à DotB une seule fois dans un profil, puis copie cette session dans tous les autres : pas besoin de retaper tes identifiants.</div></div>
       <div class="ha"><select class="input" id="dotb-src" style="width:230px">${[...d.profiles].sort((a, b) => a.num - b.num).map((p) => `<option value="${p.id}">${pcode(p.num)} · ${esc(p.name)}</option>`).join('')}</select>
         <button class="btn primary" data-act="dotb-copy-session">${ic('copy')}Copier vers tous</button></div>
@@ -927,7 +947,7 @@ function pageExtensions() {
   <div class="page-body">
     ${dotbExtCard()}
     <div class="card">
-      <div class="card-head"><div class="hi" style="color:#60a5fa;background:rgba(59,130,246,.12)">${ic('link')}</div>
+      <div class="card-head"><div class="hi" style="color:var(--info);background:rgba(59,130,246,.12)">${ic('link')}</div>
         <div><h3>Ajouter depuis le Chrome Web Store</h3><div class="hs">Colle le lien de la page de l’extension : elle est téléchargée, gardée avec son identifiant officiel et mise à jour automatiquement.</div></div></div>
       <div class="card-body">
         <div class="input-row"><input class="input mono" id="ext-url" placeholder="https://chromewebstore.google.com/detail/…"><button class="btn primary" data-act="ext-webstore" id="ext-add-btn">${ic('plus')}Ajouter</button></div>
@@ -986,7 +1006,7 @@ function pageSettings() {
     <div class="grid2">
       <div class="col">
         <div class="card">
-          <div class="card-head"><div class="hi" style="color:#f59e0b;background:rgba(245,158,11,.12)">${ic('globe')}</div>
+          <div class="card-head"><div class="hi" style="color:var(--orange);background:rgba(245,158,11,.12)">${ic('globe')}</div>
             <div><h3>Navigateur</h3><div class="hs">Le navigateur est lancé avec un dossier isolé par profil.</div></div></div>
           <div class="card-body">
             <div class="field"><label>Moteur</label>
@@ -1003,7 +1023,7 @@ function pageSettings() {
         </div>
 
         <div class="card">
-          <div class="card-head"><div class="hi" style="color:#60a5fa;background:rgba(59,130,246,.12)">${ic('pulse')}</div>
+          <div class="card-head"><div class="hi" style="color:var(--info);background:rgba(59,130,246,.12)">${ic('pulse')}</div>
             <div><h3>Tests de proxy</h3><div class="hs">Connexion à travers chaque proxy pour lire l’IP publique et le pays.</div></div></div>
           <div class="card-body">
             <div class="field" style="max-width:260px"><label>Délai max. (s)</label><input class="input" id="set-timeout" type="number" min="2" max="60" value="${esc(s.proxyTimeout)}"></div>
@@ -1013,7 +1033,7 @@ function pageSettings() {
         </div>
 
         <div class="card">
-          <div class="card-head"><div class="hi" style="color:#22c55e;background:rgba(34,197,94,.12)">${ic('shield')}</div>
+          <div class="card-head"><div class="hi" style="color:var(--green);background:rgba(34,197,94,.12)">${ic('shield')}</div>
             <div><h3>Protection et performances</h3><div class="hs">Empreinte par profil, notifications Windows et économie de RAM.</div></div></div>
           <div class="setrow" style="border-top:none"><div class="st"><b>Empreinte unique par profil</b><span>Écran, carte graphique (même marque que ton PC), cœurs, mémoire, plus langue et fuseau calés sur le pays du proxy.</span></div>
             <div class="toggle ${s.fpEnabled !== false ? 'on' : ''}" data-act="tg-setting" data-k="fpEnabled"></div></div>
@@ -1050,7 +1070,7 @@ function pageSettings() {
         </div>
 
         <div class="card">
-          <div class="card-head"><div class="hi" style="color:#60a5fa;background:rgba(59,130,246,.12)">${ic('clock')}</div>
+          <div class="card-head"><div class="hi" style="color:var(--info);background:rgba(59,130,246,.12)">${ic('clock')}</div>
             <div><h3>Surveillance</h3><div class="hs">Contrôle du matin et alerte de rythme de publication DotB.</div></div></div>
           <div class="setrow" style="border-top:none"><div class="st"><b>Contrôle du matin</b><span>Chaque jour, GB vérifie tous les comptes (même fermés) : Vinted connecté, proxy, restrictions, DotB, IP partagée. Résumé en notification et dans Santé.</span></div>
             <div class="hours"><input class="input" id="set-mhour" type="number" min="0" max="23" value="${(s.morningCheck || {}).hour ?? 8}"> h <button class="btn sm" data-act="save-morning">OK</button></div>
@@ -1060,7 +1080,7 @@ function pageSettings() {
         </div>
 
         <div class="card">
-          <div class="card-head"><div class="hi" style="color:#f97316;background:rgba(249,115,22,.12)">${ic('flame')}</div>
+          <div class="card-head"><div class="hi" style="color:var(--orange);background:rgba(249,115,22,.12)">${ic('flame')}</div>
             <div><h3>Warm</h3><div class="hs">Navigation humaine : leboncoin, Wikipédia, sites FR (cookies acceptés), puis une balade sur Vinted (recherches, annonces regardées, sans favori ni message).</div></div></div>
           <div class="setrow" style="border-top:none"><div class="st"><b>Durée</b><span>Court ≈ 2-3 min · Normal ≈ 5-8 min · Long ≈ 10-15 min</span></div>
             <div class="seg">${['court', 'normal', 'long'].map((k) => `<span class="${(s.warmIntensity || 'court') === k ? 'active' : ''}" data-warm="${k}">${k[0].toUpperCase() + k.slice(1)}</span>`).join('')}</div></div>
@@ -1073,7 +1093,7 @@ function pageSettings() {
 
       <div class="col">
         <div class="card">
-          <div class="card-head"><div class="hi" style="color:#f59e0b;background:rgba(245,158,11,.12)">${ic('bolt')}</div>
+          <div class="card-head"><div class="hi" style="color:var(--orange);background:rgba(245,158,11,.12)">${ic('bolt')}</div>
             <div><h3>DotB</h3><div class="hs">${s.hasDotbToken ? (dotbError() ? esc(dotbError()) : 'Token API enregistré') : 'Token API non configuré'}</div></div>
             <div class="ha"><button class="btn sm" data-go="dotb">Ouvrir la page DotB ›</button></div></div>
           <div class="setrow"><div class="st"><b>Messages traités par DotB</b><span>Plage choisie pour « Messages aux likes » et « Smart Agent » quand GB démarre les automatisations. Appliqué au prochain démarrage de DotB (⋯ › Démarrer les automatisations DotB pour l’appliquer tout de suite).</span></div>
@@ -1121,7 +1141,7 @@ function pageSettings() {
 
         <!-- 2.9.90 : card Recours Vinted — modèle de texte + URL de la page de contestation -->
         <div class="card">
-          <div class="card-head"><div class="hi" style="color:#ef4444;background:rgba(239,68,68,.12)">${ic('alert')}</div>
+          <div class="card-head"><div class="hi" style="color:var(--red);background:rgba(239,68,68,.12)">${ic('alert')}</div>
             <div><h3>Recours Vinted</h3><div class="hs">Modèle pré-rempli quand tu ouvres un profil banni en mode recours. Tu relis toujours avant d'envoyer.</div></div></div>
           <div class="card-body">
             <div class="field"><label>Page de contestation Vinted</label>
@@ -1279,7 +1299,7 @@ function profileModal(p) {
     if (!raw) return ($('#pm-test-res', ov).textContent = 'Aucun proxy : le profil sortira avec l’IP réelle du PC.');
     $('#pm-test-res', ov).innerHTML = '<span class="inline"><span class="spin"></span>Test en cours…</span>';
     const r = await gb.invoke('proxy:testRaw', raw);
-    $('#pm-test-res', ov).innerHTML = r.ok ? `<span style="color:#4ade80">En ligne — ${esc(r.ip)} · ${esc(r.country)} (${r.ms} ms)</span>` : `<span style="color:#f87171">Échec : ${esc(r.error)}</span>`;
+    $('#pm-test-res', ov).innerHTML = r.ok ? `<span style="color:var(--green)">En ligne — ${esc(r.ip)} · ${esc(r.country)} (${r.ms} ms)</span>` : `<span style="color:var(--red)">Échec : ${esc(r.error)}</span>`;
   });
   $('#pm-save', ov).addEventListener('click', async () => {
     const dotbId = $('#pm-dotb', ov).value.trim() || null;
@@ -1363,7 +1383,7 @@ function proxyModal(p) {
     if (!raw) return ($('#px-res', ov).textContent = 'Renseigne au moins le serveur et le port.');
     $('#px-res', ov).innerHTML = '<span class="inline"><span class="spin"></span>Test en cours…</span>';
     const r = await gb.invoke('proxy:testRaw', raw);
-    $('#px-res', ov).innerHTML = r.ok ? `<span style="color:#4ade80">En ligne — ${esc(r.ip)} · ${esc(r.country)} · ${esc(r.city || '')} (${r.ms} ms)</span>` : `<span style="color:#f87171">Échec : ${esc(r.error)}</span>`;
+    $('#px-res', ov).innerHTML = r.ok ? `<span style="color:var(--green)">En ligne — ${esc(r.ip)} · ${esc(r.country)} · ${esc(r.city || '')} (${r.ms} ms)</span>` : `<span style="color:var(--red)">Échec : ${esc(r.error)}</span>`;
   });
   $('#px-save', ov).addEventListener('click', async () => {
     const r = await gb.invoke('proxy:set', p.id, build());
@@ -1542,6 +1562,10 @@ async function startWarm(ids) {
   }
 }
 
+async function runLot(geste, ids) {
+  const r = await gb.invoke('lot:run', geste, ids);
+  toast(r && r.ok ? `C’est parti pour ${r.total} profil(s), l’un après l’autre` : (r && r.error) || 'Impossible', r && r.ok ? 'ok' : 'err');
+}
 const ACTIONS = {
   refresh: () => { refresh(); if (S.data && S.data.settings.hasDotbToken) loadDotb(S.page === 'dotb' ? (DOTB_TABS.find((t) => t.k === S.dotbTab) || DOTB_TABS[0]).ep : '/accounts', true); },
   theme: () => gb.invoke('settings:save', { theme: isLight(S.data) ? 'dark' : 'light' }),
@@ -1559,6 +1583,11 @@ const ACTIONS = {
   },
   open: (el) => openProfiles([el.dataset.id]),
   close: (el) => gb.invoke('profile:close', [el.dataset.id]),
+  'import-menu': (el) => openMenu(el, [{ label: 'Depuis Brave ou Scalency…', icon: 'download', run: () => ACTIONS['brave-import']() }, { label: 'Des connexions (cookies)…', icon: 'upload', run: () => ACTIONS['cookie-import']() }]),
+  'bulk-gestes': (el) => { const ids = [...S.selected]; openMenu(el, [{ header: `${ids.length} profil(s)` }, { label: 'Recharger Vinted', icon: 'refresh', run: () => runLot('vinted', ids) }, { label: 'Relancer DotB', icon: 'bolt', run: () => runLot('dotb', ids) }, { label: 'Libérer la RAM', icon: 'cpu', run: () => runLot('ram', ids) }]); },
+  case: (el) => { const p = prof(el.dataset.id); if (!p) return; if (p.banned) return ACTIONS['filter-banned'](); if (p.open) return ACTIONS.show(el); if (!p.launching) openProfiles([p.id]); },
+  'lot-stop': () => gb.invoke('lot:stop'),
+  'lot-vu': () => { const l = S.data.lot; S.lotVu = l.label + l.total + l.bad.join(); render(); },
   show: async (el) => { const r = await gb.invoke('profile:show', el.dataset.id); if (r && r.ok === false) toast(r.error || 'Impossible d’afficher', 'err'); },
   // ── 2.9.90 : ban à vie + recours ────────────────────────────────────────
   'filter-banned': () => { S.filter = 'banned'; render(); },
@@ -1946,6 +1975,7 @@ function goPage(page) {
   render();
   if (page === 'dotb') loadDotb((DOTB_TABS.find((t) => t.k === S.dotbTab) || DOTB_TABS[0]).ep);
   if (page === 'optim' && window.openOptim) window.openOptim();
+  if (page === 'mur') window.openMur();
   if (page === 'health') { loadRam(); if (S.data.settings.hasDotbToken) loadDotb('/accounts'); }
 }
 setInterval(() => { if (S.page === 'health') loadRam(); if (S.page === 'accounts') render(); }, 30000);
@@ -1959,7 +1989,7 @@ setInterval(() => { document.querySelectorAll('.warm-chrono').forEach((e) => { e
 
 document.addEventListener('click', (e) => {
   const inMenu = e.target.closest('.menu');
-  const opener = e.target.closest('[data-act="row-menu"],[data-act="bulk-status"],[data-act="bulk-group"],[data-act="row-status"],[data-act="add-tag"],[data-act="bulk-auto"],[data-act="acc-menu"]');
+  const opener = e.target.closest('[data-act="row-menu"],[data-act="bulk-status"],[data-act="bulk-group"],[data-act="row-status"],[data-act="add-tag"],[data-act="bulk-auto"],[data-act="import-menu"],[data-act="bulk-gestes"],[data-act="acc-menu"]');
   if (!inMenu && !opener) closeMenu();
 
   const nav = e.target.closest('.nav-item');

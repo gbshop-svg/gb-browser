@@ -20,6 +20,7 @@ const winicon = require('./winicon');
 const optimize = require('./optimize');
 const { Discord, LoadWatch, validUrl: validHook, DEFAULT_CATS, catOf } = require('./discord');
 const { History } = require('./history');
+const { Repair } = require('./repair');
 
 app.disableHardwareAcceleration();
 
@@ -241,6 +242,8 @@ function publicState({ withLogs = true } = {}) {
     realIp,
     update: updateState,
     morningRunning,
+    lot: lot && { on: lot.on, geste: lot.geste, label: lot.label, total: lot.total, n: lot.n, now: lot.now, bad: lot.bad },
+    repairs: repair.last,
     dotbInstalling,
     dotbActivity: store.dotbActivity || {},
     dotbOverview: store.dotbOverview || null,
@@ -1117,7 +1120,7 @@ async function afterLaunch(id, pages, geo) {
   if (p.dotbAuto && !noDotbSessions.has(id)) setTimeout(() => runDotbAuto(id).catch(() => {}), 15000);
 }
 
-async function runDotbAuto(id, { force = false } = {}) {
+async function runDotbAuto(id, { force = false, quiet = false } = {}) {
   const p = findProfile(id);
   if (!p || !(await portAlive(portOf(p)))) return { ok: false, error: 'Profil fermé' };
   // 2.9.90 : DotB ne démarre jamais sur un profil banni (mode recours only)
@@ -1143,7 +1146,7 @@ async function runDotbAuto(id, { force = false } = {}) {
     const txt = Object.entries(res).map(([k, v]) => `${{ likes: 'Likes', agent: 'Smart Agent', orders: 'Commandes', bridge: 'Bridge' }[k]} : ${v}`).join(' · ');
     const bad = Object.values(res).some((v) => !/démarré|déjà actif/.test(v));
     log(`${pcode(p)} automatisations DotB — ${txt}`, bad ? 'warn' : 'success');
-    if (bad) notify('DotB : démarrage incomplet', `${pcode(p)} ${p.name} — ${txt}`);
+    if (bad && !quiet) notify('DotB : démarrage incomplet', `${pcode(p)} ${p.name} — ${txt}`);
     p.dotbStartedAt = new Date().toISOString();
     save();
     // Retour sur la page bleue DotB (c'est elle qui garde les onglets actifs, sans mise en veille) :
@@ -2678,10 +2681,11 @@ let lastOrderCheck = new Date().toISOString();
 //   1) relance des automatisations DotB (bridge) ; 2) si toujours hors ligne 10 min après : fermeture + réouverture du profil.
 // Jamais : profil occupé (hausse de prix, warm, démarrage…), en prudence, de nuit (mode nuit), plus d'une réparation à la fois,
 // plus de 6 réparations / profil / jour, ni moins de 10 min entre deux essais.
+let dotbGeneral = false; // presque tous hors ligne d'un coup : c'est DotB lui-même, relancer les profils n'aide pas
 const dotbDownSince = new Map(); const dotbHeal = new Map(); let dotbHealBusy = false;
 async function dotbAutoHeal(prof, on, label) {
   const id = prof.id;
-  if (on) { dotbDownSince.delete(id); const h = dotbHeal.get(id); if (h && h.step) { log(`${pcode(prof)} : DotB de nouveau en ligne`, 'success'); dotbHeal.set(id, { ...h, step: 0 }); } return; }
+  if (on) { dotbDownSince.delete(id); const h = dotbHeal.get(id); if (h && h.step) { log(`${pcode(prof)} : DotB de nouveau en ligne`, 'success'); repair.note(prof, 'DotB remis en ligne', true); dotbHeal.set(id, { ...h, step: 0 }); } return; }
   if (!prof.dotbAuto || !openSet.has(id) || launching.has(id) || (nightOn() && inNight())) { dotbDownSince.delete(id); return; } // 2.9.53 : surveillé aussi en prudence
   const now = Date.now();
   if (!dotbDownSince.has(id)) { dotbDownSince.set(id, now); return; }
@@ -2689,16 +2693,22 @@ async function dotbAutoHeal(prof, on, label) {
   if (dotbHealBusy || busy.has(id)) return;
   const d = today(); const h = dotbHeal.get(id) || { at: 0, step: 0, day: d, n: 0 };
   if (h.day !== d) { h.day = d; h.n = 0; h.step = 0; }
-  if (now - h.at < 10 * 60e3 || h.n >= 6) return;
+  if (now - h.at < 10 * 60e3 || now < (h.until || 0) || h.n >= 6 || dotbGeneral || store.settings.autoRepair === false) return;
+  if (h.step === 2) { // relancé puis rouvert, et toujours rien : là, on prévient
+    dotbHeal.set(id, { ...h, step: 0, at: now, until: now + 2 * 3600e3 });
+    repair.note(prof, 'DotB toujours hors ligne après deux essais', false);
+    notify('DotB hors ligne', `${pcode(prof)} ${prof.name} : relancé puis rouvert, sans succès. Regarde-le sur le Mur.`);
+    return;
+  }
   dotbHealBusy = true;
   try {
     h.at = now; h.n++;
     if (!h.step) {
       h.step = 1; dotbHeal.set(id, h);
       log(`${pcode(prof)} : DotB hors ligne depuis plus de 6 min → relance des automatisations (${label})`, 'warn');
-      await runDotbAuto(id).catch(() => {});
+      await runDotbAuto(id, { quiet: true }).catch(() => {});
     } else {
-      h.step = 0; dotbHeal.set(id, h);
+      h.step = 2; dotbHeal.set(id, h);
       log(`${pcode(prof)} : DotB toujours hors ligne → fermeture et réouverture du profil`, 'warn');
       await closeProfile(id, { quiet: true, keepInList: true }).catch(() => {});
       await sleep(5000);
@@ -2715,6 +2725,11 @@ async function dotbWatch() {
     const list = (acc.data && (acc.data.data || acc.data)) || [];
     dotbAccountsCache = Array.isArray(list) ? list : [];
     autoLinkDotb();
+    { const suivis = store.profiles.filter((x) => x.dotbAuto && openSet.has(x.id) && !launching.has(x.id) && x.dotbStartedAt && Date.now() - Date.parse(x.dotbStartedAt) > 6 * 60e3)
+        .map((x) => dotbAccountsCache.find((a) => String(a.id) === String(x.dotbAccountId))).filter(Boolean), hors = suivis.filter((a) => !(a.bridge && a.bridge.connected)).length;
+      const g = hors >= 3 && hors * 2 > suivis.length;
+      if (g && !dotbGeneral && !(nightOn() && inNight())) notify('DotB hors ligne', `${hors} comptes sur ${suivis.length} en même temps : ça vient de DotB. GB attend que ça revienne, sans relancer les profils.`);
+      dotbGeneral = g; }
     for (const a of Array.isArray(list) ? list : []) {
       const on = !!(a.bridge && a.bridge.connected);
       const prev = bridgeState.get(a.id);
@@ -2723,7 +2738,8 @@ async function dotbWatch() {
       if (prof) dotbAutoHeal(prof, on, a.login || a.id).catch(() => {});
       if (prev === true && !on && prof && !(nightOn() && inNight())) {
         log(`${pcode(prof)} : DotB hors ligne (${a.login || a.id})`, 'warn');
-        notify('DotB hors ligne', `${pcode(prof)} ${prof.name} (${a.login || ''}) : l’extension ne répond plus.`);
+        const suivi = store.settings.autoRepair !== false && prof.dotbAuto && openSet.has(prof.id); // GB répare d'abord et ne prévient que s'il n'y arrive pas
+        if (!suivi && !dotbGeneral) notify('DotB hors ligne', `${pcode(prof)} ${prof.name} (${a.login || ''}) : l’extension ne répond plus.`);
       }
     }
   }
@@ -3886,6 +3902,80 @@ async function doGeste(p, geste) {
   });
   throw new Error('geste inconnu');
 }
+/** Une page Vinted en panne ? 'ok', 'skip' (rien à dire) ou le motif. */
+async function probeVinted(p) {
+  if (busy.has(p.id) || launching.has(p.id) || openQueue.has(p.id)) return 'skip';
+  return withPage(p, async (c, pages) => {
+    if (pages.some((x) => EN_PUBLICATION.test(x.url))) return 'skip';
+    const t = pages.find((x) => VINTED_PAGE.test(x.url));
+    if (!t) return 'skip';
+    const { sessionId } = await c.send('Target.attachToTarget', { targetId: t.targetId, flatten: true }, undefined, 8000);
+    const r = await c.send('Runtime.evaluate', { expression: 'location.protocol', returnByValue: true }, sessionId, 10000).catch(() => null);
+    if (!r || !r.result) return 'page Vinted figée';
+    return r.result.value === 'chrome-error:' ? 'page Vinted en erreur' : 'ok';
+  });
+}
+async function softRepair(p, why) {
+  if (/erreur/.test(why)) return doGeste(p, 'vinted');
+  // page figée : elle n'obéit plus, on la remplace par une neuve
+  await withPage(p, async (c, pages) => {
+    const t = pages.find((x) => VINTED_PAGE.test(x.url));
+    await c.send('Target.createTarget', { url: 'https://www.vinted.fr/' });
+    if (t) await c.send('Target.closeTarget', { targetId: t.targetId }).catch(() => {});
+  });
+  await sleep(6000);
+  if (p.dotbAuto && !prudenceActive(p)) await runDotbAuto(p.id, { quiet: true });
+}
+const repair = new Repair({
+  list: () => (store.settings.autoRepair === false || (nightOn() && inNight()) || lastLoad.cpu >= 90 ? [] : [...openSet].map(findProfile).filter((p) => p && !p.banned && !p.sourcing)),
+  probe: probeVinted, soft: softRepair, hard: (p) => doGeste(p, 'relancer'), notify, log, code: pcode,
+});
+
+/** Mini-écran pour le Mur : l'onglet réellement affiché, sans rien changer dans le profil. */
+async function murShot(id) {
+  const p = findProfile(id);
+  if (!p || !openSet.has(id)) return { ok: false, error: 'fermé' };
+  return withPage(p, async (c, pages) => {
+    for (const t of pages.sort((a, b) => VINTED_PAGE.test(b.url) - VINTED_PAGE.test(a.url)).slice(0, 8)) {
+      const { sessionId } = await c.send('Target.attachToTarget', { targetId: t.targetId, flatten: true }, undefined, 4000);
+      try {
+        const v = await c.send('Runtime.evaluate', { expression: 'document.visibilityState', returnByValue: true }, sessionId, 3000).catch(() => null);
+        if (v && v.result && v.result.value === 'hidden') continue;
+        const s = await c.send('Page.captureScreenshot', { format: 'jpeg', quality: 50 }, sessionId, 6000).catch(() => null);
+        if (!s || !s.data) continue;
+        const img = nativeImage.createFromBuffer(Buffer.from(s.data, 'base64')), w = img.getSize().width;
+        return { ok: true, at: Date.now(), site: (() => { try { return new URL(t.url).hostname.replace(/^www\./, ''); } catch { return ''; } })(), img: 'data:image/jpeg;base64,' + (w > 480 ? img.resize({ width: 480, quality: 'good' }) : img).toJPEG(62).toString('base64') };
+      } finally { await c.send('Target.detachFromTarget', { sessionId }, undefined, 2000).catch(() => {}); }
+    }
+    return { ok: false, error: 'écran illisible' };
+  });
+}
+
+/** Le même geste sur plusieurs profils, l'un après l'autre. */
+const LOT = { vinted: 'Rechargement de Vinted', dotb: 'Relance de DotB', ram: 'Libération de la RAM' };
+let lot = null;
+async function runLot(geste, ids) {
+  if (!LOT[geste]) return { ok: false, error: 'Geste inconnu' };
+  if (lot && lot.on) return { ok: false, error: 'Un geste groupé est déjà en cours' };
+  const ps = (Array.isArray(ids) && ids.length ? ids : [...openSet]).map(findProfile).filter((p) => p && openSet.has(p.id) && !p.banned && !(p.sourcing && geste !== 'ram') && !(geste === 'dotb' && !p.dotbAccountId && !p.dotbAuto));
+  if (!ps.length) return { ok: false, error: 'Aucun profil ouvert concerné' };
+  const l = lot = { on: true, geste, label: LOT[geste], total: ps.length, n: 0, now: '', bad: [], stop: false };
+  (async () => {
+    for (const p of ps) {
+      if (l.stop) break;
+      l.now = pcode(p); broadcast();
+      for (let i = 0; busy.has(p.id) && i < 30 && !l.stop; i++) await sleep(1000); // occupé : on lui laisse 30 s
+      if (l.stop) break;
+      await doGeste(p, geste).catch((e) => l.bad.push(`${pcode(p)} : ${e.message}`));
+      l.n++; broadcast();
+      if (l.n < l.total) await sleep(geste === 'ram' ? 500 : 3000);
+    }
+    l.on = false; l.now = ''; broadcast();
+    log(`${l.label} : ${l.n - l.bad.length} sur ${l.total}${l.stop ? ' (arrêté)' : ''}${l.bad.length ? ' · ' + l.bad.join(' · ') : ''}`, l.bad.length ? 'warn' : 'success');
+  })().catch((e) => { l.on = false; log(`${l.label} : ${e.message}`, 'error'); broadcast(); });
+  return { ok: true, total: ps.length };
+}
+
 async function runGeste(cmd) {
   const p = resolveProfiles(cmd.profils)[0], headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${store.settings.gbKey}` };
   const post = (route, body) => fetch(`${siteBase()}/api/gb/${route}`, { method: 'POST', headers, body: JSON.stringify(body), signal: AbortSignal.timeout(20000) }).catch(() => {});
@@ -4527,7 +4617,7 @@ function setupIPC() {
 
   // Paramètres
   handle('settings:save', (data = {}) => {
-    const allowed = ['browserPath', 'browserEngine', 'profilesDir', 'startUrl', 'gbUrl', 'theme', 'dotbToken', 'proxyTimeout', 'warmIntensity', 'warmPaused', 'closeWelcome', 'scalencyDir', 'startUrls', 'fpEnabled', 'notify', 'ecoRam', 'lightMode', 'uiPriority', 'closeToTray', 'autoWarm', 'allow3pCookies', 'autoPrudence', 'memorySaver', 'autoUpdate', 'morningCheck', 'pubAlert', 'gbKey', 'vintedIcon', 'shieldsOffVinted', 'autoStart', 'nightlyRestart', 'shieldsOffAll', 'nightShein', 'autoRaise', 'dotbRange', 'nightWarm', 'sourcingEdge', 'recoursUrl', 'recoursTemplate'];
+    const allowed = ['browserPath', 'browserEngine', 'profilesDir', 'startUrl', 'gbUrl', 'theme', 'dotbToken', 'proxyTimeout', 'warmIntensity', 'warmPaused', 'closeWelcome', 'scalencyDir', 'startUrls', 'fpEnabled', 'notify', 'ecoRam', 'lightMode', 'uiPriority', 'closeToTray', 'autoWarm', 'allow3pCookies', 'autoPrudence', 'memorySaver', 'autoUpdate', 'morningCheck', 'pubAlert', 'gbKey', 'vintedIcon', 'shieldsOffVinted', 'autoStart', 'nightlyRestart', 'shieldsOffAll', 'nightShein', 'autoRaise', 'dotbRange', 'nightWarm', 'sourcingEdge', 'recoursUrl', 'recoursTemplate', 'autoRepair'];
     for (const k of allowed) if (k in data) store.settings[k] = data[k];
     if ('profilesDir' in data) {
       store.settings.profilesDir = data.profilesDir || DEFAULT_PROFILES_DIR;
@@ -4543,6 +4633,10 @@ function setupIPC() {
   handle('gb:push', () => gbPush(true));
 
   // Historique 24 h
+  handle('mur:shot', (id) => murShot(id));
+  handle('mur:geste', async (id, geste) => { const p = findProfile(id); return p ? { ok: true, result: await doGeste(p, geste) } : { ok: false, error: 'Profil introuvable' }; });
+  handle('lot:run', (geste, ids) => runLot(geste, ids));
+  handle('lot:stop', () => { if (lot) lot.stop = true; return true; });
   handle('optim:history', () => history.series());
 
   // Alertes Discord
@@ -4675,6 +4769,7 @@ app.whenReady().then(() => {
   setInterval(() => scheduler().catch(() => {}), 60000);
   setTimeout(() => scheduler().catch(() => {}), 20000);
   setInterval(() => dotbWatch().catch(() => {}), 180000);
+  setInterval(() => repair.tick().then(broadcast).catch(() => {}), 180000);
   setInterval(() => pubWatch().catch(() => {}), 300000);
   setInterval(() => gbPush().catch(() => {}), 300000);
   setInterval(() => keepDotbFront().catch(() => {}), 300000);
@@ -4692,7 +4787,8 @@ app.whenReady().then(() => {
   // VPS saturé pendant 5 min → alerte
   { const cpu = optimize.cpuMeter(), watch = new LoadWatch(notify); cpu();
     const ramPct = () => Math.round(100 * (1 - os.freemem() / os.totalmem()));
-    setTimeout(() => { lastLoad = { cpu: optimize.cpuPercent(), ram: ramPct() }; }, 5000);
+    // au démarrage, GB et les profils se lancent : ce pic n'a pas de sens. On mesure une fois calmé, avant le premier envoi (45 s).
+    setTimeout(() => { cpu(); setTimeout(() => { lastLoad = { cpu: cpu(), ram: ramPct() }; }, 10000); }, 30000);
     setInterval(() => { lastLoad = { cpu: cpu(), ram: ramPct() }; watch.sample(lastLoad.cpu, lastLoad.ram); history.add(lastLoad.cpu, lastLoad.ram, openSet.size); }, 60e3); }
   setupUpdater();
   applyAutoStart();

@@ -73,7 +73,7 @@ function renderDeviceCard() {
   const st = S.sync.state;
   if (!st) return '<div class="hint">Chargement…</div>';
   if (!st.safeStorageAvailable) {
-    return `<div class="hint" style="color:#f87171">Stockage sécurisé (Keychain / DPAPI) indisponible — la synchronisation ne peut pas être activée sur cet appareil.</div>`;
+    return `<div class="hint" style="color:var(--red)">Stockage sécurisé (Keychain / DPAPI) indisponible — la synchronisation ne peut pas être activée sur cet appareil.</div>`;
   }
   if (!st.paired) {
     const labelDraft = S.drafts['sync-label'] ?? st.device.label ?? '';
@@ -91,7 +91,7 @@ function renderDeviceCard() {
     <div class="st"><b>Jeton d'appareil</b><span>Expire ${syncExpiresIn(st.tokenExpiresAt)} · ré-appairage demandé avant expiration</span></div>
     <button class="btn sm ghost" data-act="sync-unpair">Désappairer</button>
   </div>
-  ${st.lastError ? `<div class="hint" style="color:#f87171;padding:8px 12px">⚠ ${esc(st.lastError)}</div>` : ''}`;
+  ${st.lastError ? `<div class="hint" style="color:var(--red);padding:8px 12px">⚠ ${esc(st.lastError)}</div>` : ''}`;
 }
 
 function renderAvailableCard() {
@@ -170,19 +170,19 @@ function pageSync() {
     <div class="grid2">
       <div class="col">
         <div class="card">
-          <div class="card-head"><div class="hi" style="color:#60a5fa;background:rgba(59,130,246,.12)">${ic('link')}</div>
+          <div class="card-head"><div class="hi" style="color:var(--info);background:rgba(59,130,246,.12)">${ic('link')}</div>
             <div><h3>Cet appareil</h3><div class="hs">Appairage à GB SHOP — jeton stocké dans le Trousseau système.</div></div></div>
           <div class="card-body">${renderDeviceCard()}</div>
         </div>
         <div class="card">
-          <div class="card-head"><div class="hi" style="color:#22c55e;background:rgba(34,197,94,.12)">${ic('monitor')}</div>
+          <div class="card-head"><div class="hi" style="color:var(--green);background:rgba(34,197,94,.12)">${ic('monitor')}</div>
             <div><h3>Mes appareils</h3><div class="hs">Postes GB Browser appairés à ton organisation.</div></div></div>
           <div class="card-body">${renderDevicesCard()}</div>
         </div>
       </div>
       <div class="col">
         <div class="card">
-          <div class="card-head"><div class="hi" style="color:#f59e0b;background:rgba(245,158,11,.12)">${ic('download')}</div>
+          <div class="card-head"><div class="hi" style="color:var(--orange);background:rgba(245,158,11,.12)">${ic('download')}</div>
             <div><h3>Profils à importer</h3><div class="hs">Métadonnées uniquement — proxy à configurer après import.</div></div></div>
           <div class="card-body">${renderAvailableCard()}</div>
         </div>
@@ -206,7 +206,7 @@ function openTransferConfirmModal(t) {
   const body = `<p>Le profil <b>${esc(t.profileName)}</b> est prêt à être transféré vers <b>${esc(t.targetLabel)}</b>.</p>
   <p>Sur l'autre appareil, le même code doit s'afficher. <b>Vérifie visuellement que les deux codes correspondent avant de confirmer.</b></p>
   <div style="text-align:center;margin:20px 0">
-    <div style="font-family:monospace;font-size:48px;letter-spacing:12px;font-weight:bold;color:#60a5fa">${esc(t.verifCode)}</div>
+    <div style="font-family:monospace;font-size:48px;letter-spacing:12px;font-weight:bold;color:var(--info)">${esc(t.verifCode)}</div>
     <div class="hint">Taille chiffrée : ${(t.size / 1024 / 1024).toFixed(1)} Mo</div>
   </div>
   <p class="hint">⚠ Si les codes diffèrent, annule ce transfert.</p>`;
@@ -220,7 +220,7 @@ function openAcceptHandoffModal(handoffId, code, sourceLabel) {
   const body = `<p><b>${esc(sourceLabel)}</b> veut te transférer un profil complet.</p>
   <p>Sur <b>${esc(sourceLabel)}</b>, un code à 4 chiffres est affiché. <b>Il doit correspondre exactement à celui-ci :</b></p>
   <div style="text-align:center;margin:20px 0">
-    <div style="font-family:monospace;font-size:48px;letter-spacing:12px;font-weight:bold;color:#60a5fa">${esc(code)}</div>
+    <div style="font-family:monospace;font-size:48px;letter-spacing:12px;font-weight:bold;color:var(--info)">${esc(code)}</div>
   </div>
   <p class="hint">⚠ Si les codes diffèrent, refuse le transfert.</p>`;
   const footer = `<button class="btn ghost" data-close>Refuser</button>
@@ -235,8 +235,8 @@ function openPickProfileModal(handoffId, targetLabel, targetPubkey, targetDevice
     return;
   }
   const rows = profiles.map((p) => `<label class="setrow" style="cursor:pointer">
-    <input type="checkbox" class="gb-handoff-pick" data-profile="${esc(p.id)}" style="margin-right:12px;transform:scale(1.2);accent-color:#60a5fa">
-    <div class="st" style="flex:1"><b>${esc(p.name)}</b><span>${p.proxy ? '<span class="pill green"><span class="pd"></span>proxy configuré</span>' : '<span class="pill" style="color:#f59e0b">sans proxy</span>'}</span></div>
+    <input type="checkbox" class="gb-handoff-pick" data-profile="${esc(p.id)}" style="margin-right:12px;transform:scale(1.2);accent-color:var(--info)">
+    <div class="st" style="flex:1"><b>${esc(p.name)}</b><span>${p.proxy ? '<span class="pill green"><span class="pd"></span>proxy configuré</span>' : '<span class="pill" style="color:var(--orange)">sans proxy</span>'}</span></div>
   </label>`).join('');
   const body = `
     <div style="display:flex;gap:8px;margin-bottom:12px">
@@ -289,7 +289,7 @@ async function batchTransferProfiles(profileIds, targetLabel, targetPubkey, firs
       </div>
       <p class="hint" id="gb-batch-status" style="margin-top:8px">Préparation…</p>
     </div>
-    <details style="margin-top:12px"><summary style="cursor:pointer;color:#60a5fa">Profils (${total})</summary>
+    <details style="margin-top:12px"><summary style="cursor:pointer;color:var(--info)">Profils (${total})</summary>
       <p class="hint" style="margin-top:8px">${names.map((n) => esc(n)).join(' · ')}</p>
     </details>`;
   modal(`Transfert multiple`, body, '<button class="btn ghost" data-close>Fermer</button>', false);
