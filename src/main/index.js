@@ -1938,6 +1938,7 @@ async function gbCommandsTick() {
         await fetch(`${base}/api/gb/commands`, { method: 'POST', headers, body: JSON.stringify({ id: c.id, ok: true, result: JSON.stringify(out) }) }).catch(() => {});
         continue;
       }
+      if (c.action === 'distance') { runGeste(c).catch((e) => log(`À distance : ${e.message}`, 'warn')); continue; }
       if (c.action === 'ouvrir' || c.action === 'fermer') { runOrder(c).catch((e) => log(`Ordre du site : ${e.message}`, 'warn')); continue; }
       const ps = resolveProfiles(c.profils);
       const done = [];
@@ -3810,7 +3811,9 @@ async function siteAlert(type, titre, texte) {
 }
 const alertSeen = new Map();
 function alertOut(title, body) {
-  const cat = catOf(title), on = { ...DEFAULT_CATS, ...(store.settings.discordCats || {}) }[cat];
+  const cat = catOf(title);
+  if (SITE_ALERTS.includes(cat)) history.event(cat, title, body); // même si l'alerte est coupée : sert au bilan du matin
+  const on = { ...DEFAULT_CATS, ...(store.settings.discordCats || {}) }[cat];
   if (!on) return;
   if (!store.settings.gbKey || !siteBase() || !SITE_ALERTS.includes(cat)) { discord.alert(title, body); return; }
   const k = `${title}|${body}`, now = Date.now();
@@ -3823,7 +3826,8 @@ function alertOut(title, body) {
 function siteEtat() {
   return { cpu: lastLoad.cpu, coeurs: os.cpus().length, ouverts: openSet.size, total: store.profiles.filter((p) => !p.archived).length, attente: openQueue.size,
     groupes: groupList().map((nom) => { const l = inGroup(nom); return { nom, ouverts: l.filter((p) => openSet.has(p.id)).length, total: l.length }; }),
-    histo: history.series().map((h) => [Math.round(h.t / 60e3), h.cpu, h.ram, h.open]) };
+    histo: history.series().map((h) => [Math.round(h.t / 60e3), h.cpu, h.ram, h.open]),
+    evts: history.events().map((e) => [Math.round(e[0] / 60e3), e[1], e[2], e[3]]) };
 }
 // Un profil vient de s'ouvrir ou de se fermer : le site est prévenu vite, mais au plus toutes les 20 s
 let pushSoon = null, lastPush = 0;
@@ -3831,6 +3835,73 @@ function gbPushSoon() {
   if (pushSoon || !store.settings.gbKey) return;
   pushSoon = setTimeout(() => { pushSoon = null; gbPush().catch(() => {}); }, Math.max(2000, lastPush + 20000 - Date.now()));
 }
+// ── Contrôle à distance (site et /capture dans Discord) ──
+// Des gestes précis seulement : voir l'écran, recharger Vinted, relancer DotB ou le profil, libérer la RAM.
+const VINTED_PAGE = /^https:\/\/([a-z0-9-]+\.)?vinted\.[a-z.]+\//i, EN_PUBLICATION = /vinted\.[a-z.]+\/(items\/new|items\/\d+\/edit|upload)/i;
+let gesteAt = 0; // un geste récent : les ordres sont relevés toutes les 3 s au lieu de 15
+async function withPage(p, fn) {
+  const c = await CDP.forPort(portOf(p));
+  try {
+    const { targetInfos } = await c.send('Target.getTargets');
+    const pages = targetInfos.filter((x) => x.type === 'page' && !/^(devtools|chrome|brave|about):/.test(x.url || ''));
+    return await fn(c, pages);
+  } finally { c.close(); }
+}
+function screenOf(p) {
+  return withPage(p, async (c, pages) => {
+    const t = pages.find((x) => VINTED_PAGE.test(x.url)) || pages[0];
+    if (!t) return null;
+    const { sessionId } = await c.send('Target.attachToTarget', { targetId: t.targetId, flatten: true });
+    const shot = () => c.send('Page.captureScreenshot', { format: 'jpeg', quality: 60 }, sessionId, 8000).catch(() => null);
+    let r = await shot();
+    if (!r) { await c.send('Page.bringToFront', {}, sessionId).catch(() => {}); await sleep(600); r = await shot(); } // onglet caché : il ne se dessine pas
+    await c.send('Target.detachFromTarget', { sessionId }).catch(() => {});
+    return r && r.data ? { img: r.data, url: (t.url || '').split(/[?#]/)[0].slice(0, 200) } : null;
+  });
+}
+async function doGeste(p, geste) {
+  if (geste === 'relancer') {
+    if (p.banned) throw new Error('profil banni : pas relancé');
+    if (busy.has(p.id)) throw new Error(`occupé (${busy.get(p.id)})`);
+    if (openSet.has(p.id)) { await closeProfile(p.id, { quiet: true, keepInList: true }); await sleep(4000); }
+    const r = await openProfile(p.id, p.sourcing ? { url: 'https://fr.shein.com/' } : {});
+    if (!r.ok) throw new Error(r.error);
+    await waitAlive(portOf(p), 20000); await sleep(6000);
+    return 'profil relancé';
+  }
+  if (!(await portAlive(portOf(p)))) throw new Error('profil fermé');
+  if (geste === 'capture') return 'capture faite';
+  if (busy.has(p.id)) throw new Error(`occupé (${busy.get(p.id)})`);
+  if (geste === 'ram') { await purgeRam(p.id); return 'RAM libérée'; }
+  if (geste === 'dotb') { const r = await runDotbAuto(p.id); if (!r || r.ok === false) throw new Error((r && r.error) || 'DotB n’a pas démarré'); return 'DotB relancé'; }
+  if (geste === 'vinted') return withPage(p, async (c, pages) => {
+    if (p.sourcing) throw new Error('profil Sourcing : pas de Vinted');
+    if (pages.some((x) => EN_PUBLICATION.test(x.url))) throw new Error('une annonce est en cours de publication, réessaie après');
+    const t = pages.find((x) => VINTED_PAGE.test(x.url));
+    if (!t) { await c.send('Target.createTarget', { url: 'https://www.vinted.fr/' }); await sleep(6000); return 'Vinted ouvert'; }
+    const { sessionId } = await c.send('Target.attachToTarget', { targetId: t.targetId, flatten: true });
+    await c.send('Page.reload', {}, sessionId); await sleep(5000);
+    await c.send('Target.detachFromTarget', { sessionId }).catch(() => {});
+    return 'Vinted rechargé';
+  });
+  throw new Error('geste inconnu');
+}
+async function runGeste(cmd) {
+  const p = resolveProfiles(cmd.profils)[0], headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${store.settings.gbKey}` };
+  const post = (route, body) => fetch(`${siteBase()}/api/gb/${route}`, { method: 'POST', headers, body: JSON.stringify(body), signal: AbortSignal.timeout(20000) }).catch(() => {});
+  gesteAt = Date.now();
+  let ok = true, result;
+  try { if (!p) throw new Error('profil introuvable'); result = await doGeste(p, cmd.geste); } catch (e) { ok = false; result = e.message; }
+  if (p && await portAlive(portOf(p))) { // l'écran après coup, même si le geste a raté : on voit pourquoi
+    const s = await screenOf(p).catch(() => null);
+    if (s) await post('screenshot', { commande: cmd.id, img: s.img, note: s.url });
+    else if (cmd.geste === 'capture' && ok) { ok = false; result = 'écran illisible pour l’instant'; }
+  }
+  if (cmd.geste !== 'capture') log(`À distance · ${p ? pcode(p) : '?'} : ${result}`, ok ? 'success' : 'warn');
+  await post('commands', { id: cmd.id, ok, result: String(result).slice(0, 300) });
+  gesteAt = Date.now();
+}
+
 /** Ordre « ouvrir » / « fermer » du site : ne bloque pas les ordres suivants (on peut fermer pendant une longue ouverture). */
 async function runOrder(c) {
   const ps = resolveProfiles(c.profils), ids = ps.map((p) => p.id), done = [];
@@ -4610,7 +4681,8 @@ app.whenReady().then(() => {
   setInterval(() => raiseTick().catch(() => {}), 10 * 60e3);
   setTimeout(() => syncGbExtension().catch(() => {}), 90e3);
   setInterval(() => syncGbExtension().catch(() => {}), 30 * 60e3); // nouvelle version sur le site → installée en 30 min max
-  setInterval(() => gbCommandsTick().catch(() => {}), 15e3); // ordres du site : bot GB, dashboard, connecteur Claude
+  let lastTick = 0;
+  setInterval(() => { const now = Date.now(); if (now - lastTick < (now - gesteAt < 120e3 ? 2900 : 14900)) return; lastTick = now; gbCommandsTick().catch(() => {}); }, 3e3); // ordres du site : bot GB, dashboard, connecteur Claude
   setTimeout(() => dotbAutoUpdate().catch(() => {}), 2 * 60e3); setInterval(() => dotbAutoUpdate().catch(() => {}), 30 * 60e3); // 2.9.52 : mise à jour auto de DotB
   // Nouvelles fenêtres ouvertes dans un profil : on leur remet l'icône Vinted
   setInterval(() => { for (const id of openSet) applyTaskbarIcon(id).catch(() => {}); }, 30000);
