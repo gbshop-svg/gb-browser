@@ -1961,10 +1961,9 @@ const ACTIONS = {
   'save-recours': async () => {
     const url = ($('#set-recours-url').value || '').trim();
     const tpl = ($('#set-recours-template').value || '').trim();
-    if (!tpl) return toast('Le modèle ne peut pas être vide', 'err');
     if (url && !/^https?:\/\//i.test(url)) return toast('L’URL doit commencer par http(s)://', 'err');
     await gb.invoke('settings:save', { recoursUrl: url || 'https://www.vinted.fr/help/customer-support', recoursTemplate: tpl });
-    toast('Modèle de recours enregistré', 'ok');
+    toast(tpl ? 'Modèle de recours enregistré' : 'GB écrira un texte neutre pour chaque compte', 'ok');
   },
 };
 
