@@ -19,4 +19,8 @@ vu.get('d').fait = 1e12; a.equal(gonfle(vu, ram, 90, 1e12 + 3600e3), null); a.eq
 { const v2 = new Map(), tous = { a: 2 * G, b: 2.1 * G, c: 2.2 * G, d: 2.4 * G }; for (let i = 0; i < 5; i++) a.equal(gonfle(v2, tous, 95, 1e12), null); } // tous lourds : aucun n'est anormal
 a.deepEqual(incident('VPS saturé', 'x'), { cle: 'vps', ok: false }); a.deepEqual(incident('Reconnecté à Vinted', 'P005 pauline est'), { cle: 'vinted:P005', ok: true });
 a.deepEqual(incident('Profil planté', 'P006 jade a'), { cle: 'plantage:P006', ok: false }); a.equal(incident('Relance suspendue', 'P006 jade a'), null); a.equal(incident('Compte banni à vie', 'P006 jade'), null); a.equal(incident('Proxy hors ligne', 'zzz'), null);
+{ const { parVentes, aSacrifier, heureVente, seuilRam } = require('../src/main/soins'), V = { 1: [0, 4], 2: [5, 20], 3: [0, 0], 4: [0, 0] }, t = 1e12, p = (id, d, min = 60) => ({ id, dotbAccountId: d, lastOpened: new Date(t - min * 60e3).toISOString() }), l = [p('a', '1'), p('b', '3'), p('c', '2'), p('d', null), p('e', '9')];
+  a.deepEqual(parVentes(l, V).map((x) => x.id), ['c', 'a', 'b', 'd', 'e']); a.deepEqual(parVentes(l, null).map((x) => x.id), ['a', 'b', 'c', 'd', 'e']);
+  a.equal(aSacrifier(l, V, t).id, 'b'); a.equal(aSacrifier([p('a', '1'), p('d', null), p('e', '9')], V, t), null); a.equal(aSacrifier([p('b', '3', 5)], V, t), null); a.equal(aSacrifier([p('b', '3'), p('z', '4')], V, t, { b: 1, z: 2 }).id, 'z'); a.equal(aSacrifier(l, undefined, t), null);
+  a.deepEqual([17, 18, 22, 23].map(heureVente), [false, true, true, false]); a.deepEqual([10, 17, 20].map(seuilRam), [92, 85, Infinity]); }
 console.log('SOINS OK');

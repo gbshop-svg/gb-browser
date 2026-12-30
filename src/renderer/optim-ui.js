@@ -75,6 +75,8 @@ window.pageOptim = function pageOptim() {
       <div class="card">
         <div class="card-head"><div><h3>Réglages</h3></div></div>
         ${tg('autoOptim', s.autoOptim !== false, 'Optimisation automatique', 'Toutes les 2 h, et dès que le VPS sature : onglets inutiles fermés, RAM rendue si elle manque, réglages vérifiés.')}
+        ${tg('ventesDabord', s.ventesDabord !== false, 'Les comptes qui vendent d’abord', 'Ils s’ouvrent et se réparent en premier. Si la RAM est pleine, GB ferme un compte qui n’a rien vendu en 30 jours, puis le rouvre quand il y a de la place.')}
+        ${tg('heuresVente', s.heuresVente !== false, 'Heures de vente protégées', 'De 18 h à 23 h : aucune fermeture pour la RAM ni entretien, et les pannes de DotB sont réparées deux fois plus vite.')}
         ${st.defender ? `<div class="setrow"><div class="st"><b>Antivirus plus discret</b><span>Les analyses de Windows Defender visent 20 % du processeur au maximum. La protection reste active.</span></div><div class="toggle ${st.defender.calm ? 'on' : ''}" data-act="opt-def"></div></div>` : ''}
         ${tg('uiPriority', s.uiPriority, 'GB Browser passe en premier', 'L’interface reste réactive même quand les profils travaillent.')}
         ${tg('lightMode', s.lightMode, 'Mode léger', 'Les profils cachés sans DotB automatique ralentissent, et les navigateurs passent après le reste. Si un warm se bloque sur un profil déjà ouvert, coupe-le.')}

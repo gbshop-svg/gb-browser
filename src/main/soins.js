@@ -50,4 +50,16 @@ function incident(titre, texte) {
   if (titre === 'Profil de nouveau stable') return { cle: `plantage:${m[1]}`, ok: true };
   return ['Profil planté', 'Profil relancé'].includes(titre) ? { cle: `plantage:${m[1]}`, ok: false } : null;
 }
-module.exports = { gonfle, incident, AUTOS, manquantes, mauvaisLiens, suite };
+// ── Ventes : l'ordre des comptes. ventes = { idDotB: [ventes 7 j, ventes 30 j] }, envoyé par le site ──
+const ventesDe = (p, ventes) => (p && p.dotbAccountId && ventes && Array.isArray(ventes[String(p.dotbAccountId)]) ? ventes[String(p.dotbAccountId)] : null);
+const points = (p, ventes) => { const v = ventesDe(p, ventes); return v ? v[0] * 3 + v[1] : 0; };
+/** Les meilleurs vendeurs d'abord ; à égalité, l'ordre d'avant est gardé. */
+const parVentes = (profils, ventes) => profils.map((p, i) => [p, i]).sort((a, b) => points(b[0], ventes) - points(a[0], ventes) || a[1] - b[1]).map((x) => x[0]);
+/** RAM pleine : le seul profil qu'on a le droit de fermer est un compte connu du site qui n'a RIEN vendu en 30 jours. */
+function aSacrifier(profils, ventes, now, ram = {}) {
+  return profils.filter((p) => { const v = ventesDe(p, ventes); return v && v[1] === 0 && p.lastOpened && now - Date.parse(p.lastOpened) > 30 * 60e3; }).sort((a, b) => (ram[b.id] || 0) - (ram[a.id] || 0))[0] || null;
+}
+/** 18 h - 23 h : on vend, on ne ferme rien. Juste avant (17 h), on fait de la place plus tôt. */
+const heureVente = (h) => h >= 18 && h < 23;
+const seuilRam = (h) => (heureVente(h) ? Infinity : h === 17 ? 85 : 92);
+module.exports = { parVentes, aSacrifier, heureVente, seuilRam, gonfle, incident, AUTOS, manquantes, mauvaisLiens, suite };

@@ -10,7 +10,7 @@ const CATS = {
   recours: ['Compte banni à vie', 'Compte réhabilité', 'Recours accepté', 'Recours refusé', 'Recours : réponse à lire'],
   dotb: ['DotB : démarrage incomplet', 'DotB ne démarre pas', 'DotB hors ligne', 'Beaucoup de publications'],
   order: ['Nouvelle commande Vinted'],
-  machine: ['VPS saturé', 'VPS de nouveau fluide', 'Profils oubliés', 'Mise à jour installée'],
+  machine: ['Fermé pour la RAM', 'VPS saturé', 'VPS de nouveau fluide', 'Profils oubliés', 'Mise à jour installée'],
   info: [], // tout le reste (contrôle du matin, fin de chauffe, mise à jour prête…)
 };
 const DEFAULT_CATS = { crash: true, proxy: true, account: true, recours: true, dotb: true, order: true, machine: true, info: false };

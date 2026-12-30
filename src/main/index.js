@@ -1525,7 +1525,7 @@ async function reopenAfterBoot() {
   if (bannedSkipped) log(`Lancement de GB : ${bannedSkipped} profil(s) banni(s) non relancés (recours à faire)`, 'warn');
   if (!ids.length) return;
   log(`Lancement de GB : réouverture de ${ids.length} profil(s)`, 'info');
-  for (const id of ids) {
+  for (const id of trierVentes(ids)) {
     if (openSet.has(id) || launching.has(id)) continue;
     await openProfile(id).catch(() => {});
     await sleep(25000); // un par un : la machine vient de démarrer
@@ -1575,7 +1575,8 @@ async function nightEnd() {
     const ids = (store.nightClosed && store.nightClosed.length ? store.nightClosed : (store.keepOpen || []))
       .filter((id) => findProfile(id) && !findProfile(id).sourcing);
     log(`☀️ Fin de nuit : réouverture de ${ids.length} compte(s) Vinted`, 'info');
-    for (const id of ids) {
+    store.fermesRam = [];
+    for (const id of trierVentes(ids)) {
       if (openSet.has(id) || launching.has(id)) continue;
       await openProfile(id).catch(() => {});
       await sleep(25000); // un par un : DotB démarre dans chacun
@@ -2738,7 +2739,7 @@ function gbAccountsPayload() {
     const bridge = p.dotbAccountId ? bridgeState.get(p.dotbAccountId) ?? bridgeState.get(String(p.dotbAccountId)) : undefined;
     return {
       id: p.id, name: `${pcode(p)} ${p.name}`.trim(), num: p.num,
-      running: openSet.has(p.id), groupe: p.group || null, banni: !!p.banned,
+      running: openSet.has(p.id), fermeRam: (store.fermesRam || []).includes(p.id) && !openSet.has(p.id), groupe: p.group || null, banni: !!p.banned,
       vinted: p.vinted ? (p.vinted.logged === true ? 'oui' : p.vinted.logged === false ? 'non' : '?') : '?',
       vintedLogin: (p.vinted && p.vinted.login) || null,
       dotb: bridge === undefined ? null : !!bridge, dotbAuto: !!p.dotbAuto,
@@ -2788,6 +2789,7 @@ async function gbPush(manual = false) {
     if (!hasBannedField && !Array.isArray(j.bannis) && manual) log(`Groupe Barbaray : réponse sans champ bannedIds — le site n'est pas à jour (redéploie)`, 'warn');
     if (Array.isArray(j.bannedIds) && j.bannedIds.length) log(`Groupe Barbaray : ${j.bannedIds.length} compte(s) banni(s) à vie signalé(s) par le site`, 'info');
     syncBannedFromSaas(j.bannedIds || [], j.unbannedIds || [], j.recoursToSend || []);
+    if (j.ventes && typeof j.ventes === 'object' && !Array.isArray(j.ventes)) store.ventes = Object.fromEntries(Object.entries(j.ventes).slice(0, 400).filter(([, v]) => Array.isArray(v) && v.length === 2 && v.every((n) => Number.isFinite(n) && n >= 0)));
     if (Array.isArray(j.bannis)) applyBannis(j.bannis, Array.isArray(j.leves) ? j.leves : []);
   } catch (e) {
     const changed = gbLinkState.ok !== false;
@@ -2940,7 +2942,7 @@ async function dotbAutoHeal(prof, on, label) {
   if (!prof.dotbAuto || !openSet.has(id) || launching.has(id) || (nightOn() && inNight())) { dotbDownSince.delete(id); return; } // 2.9.53 : surveillé aussi en prudence
   const now = Date.now();
   if (!dotbDownSince.has(id)) { dotbDownSince.set(id, now); return; }
-  if (now - dotbDownSince.get(id) < 6 * 60e3) return;
+  if (now - dotbDownSince.get(id) < (enVente() ? 3 : 6) * 60e3) return; // heures de vente : réparé plus vite
   if (dotbHealBusy || busy.has(id)) return;
   const d = today(); const h = dotbHeal.get(id) || { at: 0, step: 0, day: d, n: 0 };
   if (h.day !== d) { h.day = d; h.n = 0; h.step = 0; }
@@ -2987,10 +2989,10 @@ async function soignerAutos(list) {
   // DotB fait sa pause nocturne jusqu'à 7 h : avant 8 h, « en pause » est normal. Plus de la moitié d'un coup : ça vient de DotB.
   autosGeneral = n >= 4 && n * 2 > vus.length;
   if (parisNow().h < 8 || autosGeneral || store.settings.autoRepair === false) return;
-  for (const p of vus) {
+  for (const p of soins.parVentes(vus, store.ventes)) {
     const s = autosSoin.get(p.id) || {}; autosSoin.set(p.id, s);
     if (bad[p.id] && (busy.has(p.id) || dotbHealBusy)) continue;
-    const avant = s.etape, e = soins.suite(s, !!bad[p.id], Date.now());
+    const avant = s.etape, e = soins.suite(s, !!bad[p.id], Date.now(), enVente() ? { attente: 3 * 60e3 } : {});
     if (!bad[p.id]) { if (avant) { log(`${pcode(p)} : automatisations DotB de nouveau actives`, 'success'); regle('Automatisations relancées', `${pcode(p)} ${p.name} : tout tourne à nouveau.`); repair.note(p, 'Automatisations DotB relancées', true); } continue; }
     if (!e) continue;
     const quoi = autosDe(bad[p.id]);
@@ -3073,7 +3075,8 @@ async function dotbWatch() {
       const g = hors >= 3 && hors * 2 > suivis.length;
       if (g && !dotbGeneral && !(nightOn() && inNight())) notify('DotB hors ligne', `${hors} comptes sur ${suivis.length} en même temps : ça vient de DotB. GB attend que ça revienne, sans relancer les profils.`);
       dotbGeneral = g; }
-    for (const a of Array.isArray(list) ? list : []) {
+    const rang = (a) => { const v = (store.ventes || {})[String(a.id)]; return v ? v[0] * 3 + v[1] : 0; };
+    for (const a of (Array.isArray(list) ? [...list] : []).sort((x, y) => rang(y) - rang(x))) { // le meilleur vendeur est réparé en premier
       const on = !!(a.bridge && a.bridge.connected);
       const prev = bridgeState.get(a.id);
       bridgeState.set(a.id, on);
@@ -3128,6 +3131,7 @@ async function soignerGonfle(now = Date.now()) {
     const m = (await ramFraiche(0))[id] || avant;
     if (m < avant * 0.7) { log(`${pcode(p)} : prenait ${go(avant)} de RAM, descendu à ${go(m)}`, 'success'); return; }
     if (busy.has(id) || !openSet.has(id)) return;
+    if (enVente()) { gonfles.get(id).fait = 0; return; } // on vend : pas de fermeture, on verra après 23 h
     log(`${pcode(p)} : ${go(m)} de RAM, trop par rapport aux autres → je le rouvre`, 'warn');
     await rouvrirProfil(id);
     repair.note(p, `Rouvert : il prenait ${go(m)} de RAM`, true);
@@ -3839,7 +3843,7 @@ async function dotbLatestVersion() {
   return m ? m[1] : null;
 }
 async function dotbAutoUpdate() {
-  if (store.settings.dotbAutoUpdate === false || dotbUpd.busy) return;
+  if (store.settings.dotbAutoUpdate === false || dotbUpd.busy || enVente()) return; // elle relance les profils : jamais pendant les heures de vente
   dotbUpd.busy = true;
   try {
     const existing = store.extensions.find((e) => e.webstoreId === DOTB_EXT_ID);
@@ -4156,7 +4160,32 @@ async function faireDeLaPlace() {
   for (let i = 0; i < 6 && ramPleine(); i++) await sleep(5000);
   return !ramPleine();
 }
+// ── Les ventes décident : meilleurs vendeurs ouverts en premier, comptes sans vente fermés en dernier recours ──
+const enVente = () => store.settings.heuresVente !== false && soins.heureVente(parisNow().h);
+const trierVentes = (ids) => (store.settings.ventesDabord === false ? ids : soins.parVentes(ids.map(findProfile).filter(Boolean), store.ventes).map((p) => p.id));
+let ramHaute = 0, placeAt = 0, ramBasse = 0;
+async function gererPlace(now = Date.now()) {
+  if (store.settings.ventesDabord === false || (nightOn() && inNight())) return;
+  const h = parisNow().h, pct = 100 * (1 - os.freemem() / os.totalmem()), l = (store.fermesRam || []).filter((id) => findProfile(id) && !openSet.has(id));
+  if ((store.fermesRam || []).length !== l.length) { store.fermesRam = l; save(); }
+  ramHaute = pct >= (store.settings.heuresVente === false ? 92 : soins.seuilRam(h)) ? ramHaute + 1 : 0;
+  ramBasse = pct < 65 ? ramBasse + 1 : 0;
+  if (openQueue.size || launching.size || nightRunning || dotbHealBusy || gonfleBusy || now - placeAt < 10 * 60e3) return;
+  if (ramHaute >= 5) { // 5 minutes de suite
+    const p = soins.aSacrifier([...openSet].map(findProfile).filter((x) => x && !x.sourcing && !x.banned && visible.has(x.id) && !busy.has(x.id)), store.ventes, now, ramCache.data);
+    if (!p || await withPage(p, async (_, pages) => pages.some((x) => EN_PUBLICATION.test(x.url))).catch(() => true)) return;
+    placeAt = now; ramHaute = 0; store.fermesRam = [...l, p.id]; save();
+    await closeProfile(p.id, { quiet: true, keepInList: true }).catch(() => {});
+    log(`${pcode(p)} ${p.name} : fermé pour faire de la place (RAM ${Math.round(pct)} %, aucune vente en 30 jours)`, 'warn');
+    notify('Fermé pour la RAM', `${pcode(p)} ${p.name} : la RAM était à ${Math.round(pct)} % et ce compte n’a rien vendu en 30 jours. Il rouvrira quand il y aura de la place.`);
+    gbPushSoon();
+  } else if (ramBasse >= 15 && l.length) { // de la place depuis 15 minutes : un seul revient à la fois
+    placeAt = now; ramBasse = 0; const id = trierVentes(l)[0]; store.fermesRam = l.filter((x) => x !== id); save();
+    const p = findProfile(id); if (p && !p.banned && !p.archived) { log(`${pcode(p)} : il y a de nouveau de la place, je le rouvre`, 'info'); await openProfile(id).catch(() => {}); }
+  }
+}
 async function openMany(ids, opts = {}) {
+  ids = trierVentes(ids);
   const todo = ids.filter((id) => !openQueue.has(id)), errors = [];
   todo.forEach((id) => openQueue.add(id));
   broadcast();
@@ -4402,7 +4431,7 @@ async function softRepair(p, why) {
   if (p.dotbAuto && !prudenceActive(p)) await runDotbAuto(p.id, { quiet: true });
 }
 const repair = new Repair({
-  list: () => (store.settings.autoRepair === false || (nightOn() && inNight()) || lastLoad.cpu >= 90 ? [] : [...openSet].map(findProfile).filter((p) => p && !p.banned && !p.sourcing)),
+  list: () => (store.settings.autoRepair === false || (nightOn() && inNight()) || lastLoad.cpu >= 90 ? [] : soins.parVentes([...openSet].map(findProfile).filter((p) => p && !p.banned && !p.sourcing), store.ventes)),
   probe: probeVinted, soft: softRepair, hard: (p) => doGeste(p, 'relancer'), notify, log, code: pcode,
   fixed: (p) => { regle('Profil débloqué', `${pcode(p)} ${p.name} : la page Vinted marche à nouveau.`); regle('Profil de nouveau stable', `${pcode(p)} ${p.name} : rouvert, Vinted répond.`); },
 });
@@ -5107,7 +5136,7 @@ function setupIPC() {
 
   // Paramètres
   handle('settings:save', (data = {}) => {
-    const allowed = ['browserPath', 'browserEngine', 'profilesDir', 'startUrl', 'gbUrl', 'theme', 'dotbToken', 'proxyTimeout', 'warmIntensity', 'warmPaused', 'closeWelcome', 'scalencyDir', 'startUrls', 'fpEnabled', 'notify', 'ecoRam', 'lightMode', 'uiPriority', 'closeToTray', 'autoWarm', 'allow3pCookies', 'autoPrudence', 'memorySaver', 'autoUpdate', 'morningCheck', 'pubAlert', 'gbKey', 'vintedIcon', 'shieldsOffVinted', 'autoStart', 'nightlyRestart', 'shieldsOffAll', 'nightShein', 'autoRaise', 'dotbRange', 'nightWarm', 'sourcingEdge', 'recoursUrl', 'recoursTemplate', 'autoRepair', 'autoOptim', 'majNuit'];
+    const allowed = ['browserPath', 'browserEngine', 'profilesDir', 'startUrl', 'gbUrl', 'theme', 'dotbToken', 'proxyTimeout', 'warmIntensity', 'warmPaused', 'closeWelcome', 'scalencyDir', 'startUrls', 'fpEnabled', 'notify', 'ecoRam', 'lightMode', 'uiPriority', 'closeToTray', 'autoWarm', 'allow3pCookies', 'autoPrudence', 'memorySaver', 'autoUpdate', 'morningCheck', 'pubAlert', 'gbKey', 'vintedIcon', 'shieldsOffVinted', 'autoStart', 'nightlyRestart', 'shieldsOffAll', 'nightShein', 'autoRaise', 'dotbRange', 'nightWarm', 'sourcingEdge', 'recoursUrl', 'recoursTemplate', 'autoRepair', 'autoOptim', 'majNuit', 'ventesDabord', 'heuresVente'];
     for (const k of allowed) if (k in data) store.settings[k] = data[k];
     if ('profilesDir' in data) {
       store.settings.profilesDir = data.profilesDir || DEFAULT_PROFILES_DIR;
@@ -5304,7 +5333,8 @@ app.whenReady().then(() => {
   setInterval(() => chercherOublies().catch(() => {}), 10 * 60e3);
   setInterval(() => majDeNuit().catch((e) => { majEnCours = false; log(`Mise à jour de nuit : ${e.message}`, 'warn'); }), 5 * 60e3);
   setTimeout(bilanMajNuit, 60e3);
-  setInterval(() => optimAuto().catch(() => {}), 2 * 3600e3);
+  setInterval(() => { if (!enVente()) optimAuto().catch(() => {}); }, 2 * 3600e3);
+  setInterval(() => gererPlace().catch((e) => log(`Place : ${e.message}`, 'warn')), 60e3);
   setInterval(() => pubWatch().catch(() => {}), 300000);
   setInterval(() => gbPush().catch(() => {}), 300000);
   setInterval(() => keepDotbFront().catch(() => {}), 300000);
