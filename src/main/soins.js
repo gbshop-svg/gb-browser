@@ -48,6 +48,6 @@ function incident(titre, texte) {
   const F = { vinted: ['À reconnecter à Vinted', 'Reconnecté à Vinted'], auto: ['Automatisation arrêtée', 'Automatisations relancées'], proxy: ['Proxy hors ligne', 'Proxy de nouveau en ligne'], page: ['Profil bloqué', 'Profil débloqué'] };
   for (const [k, [ko, ok]] of Object.entries(F)) if (titre === ko || titre === ok) return { cle: `${k}:${m[1]}`, ok: titre === ok };
   if (titre === 'Profil de nouveau stable') return { cle: `plantage:${m[1]}`, ok: true };
-  return ['Profil planté', 'Profil relancé', 'Relance suspendue'].includes(titre) ? { cle: `plantage:${m[1]}`, ok: false } : null;
+  return ['Profil planté', 'Profil relancé'].includes(titre) ? { cle: `plantage:${m[1]}`, ok: false } : null;
 }
 module.exports = { gonfle, incident, AUTOS, manquantes, mauvaisLiens, suite };

@@ -18,5 +18,5 @@ a.equal(gonfle(vu, ram, 60, 1e12), null); a.equal(gonfle(vu, ram, 90, 1e12, (x) 
 vu.get('d').fait = 1e12; a.equal(gonfle(vu, ram, 90, 1e12 + 3600e3), null); a.equal(gonfle(vu, ram, 90, 1e12 + 7 * 3600e3), 'd');
 { const v2 = new Map(), tous = { a: 2 * G, b: 2.1 * G, c: 2.2 * G, d: 2.4 * G }; for (let i = 0; i < 5; i++) a.equal(gonfle(v2, tous, 95, 1e12), null); } // tous lourds : aucun n'est anormal
 a.deepEqual(incident('VPS saturé', 'x'), { cle: 'vps', ok: false }); a.deepEqual(incident('Reconnecté à Vinted', 'P005 pauline est'), { cle: 'vinted:P005', ok: true });
-a.deepEqual(incident('Relance suspendue', 'P006 jade a'), { cle: 'plantage:P006', ok: false }); a.equal(incident('Compte banni à vie', 'P006 jade'), null); a.equal(incident('Proxy hors ligne', 'zzz'), null);
+a.deepEqual(incident('Profil planté', 'P006 jade a'), { cle: 'plantage:P006', ok: false }); a.equal(incident('Relance suspendue', 'P006 jade a'), null); a.equal(incident('Compte banni à vie', 'P006 jade'), null); a.equal(incident('Proxy hors ligne', 'zzz'), null);
 console.log('SOINS OK');
