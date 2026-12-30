@@ -12,4 +12,11 @@ a.deepEqual(mauvaisLiens(ps, c), [{ id: 'p14', compte: c[1] }]);
 const s = {}, M = 60e3, r = []; for (let t = 0; t <= 24 * 60; t += 5) { const e = suite(s, true, 1e12 + t * M); if (e) r.push(e + '@' + t); }
 console.log(r.join(' ')); a.deepEqual(r.slice(0, 3).map((x) => x.split('@')[0]), ['relancer', 'rouvrir', 'prevenir']); a(r.length <= 6);
 suite(s, false, 2e12); a.equal(suite(s, true, 2e12), null); a.equal(suite(s, true, 2e12 + 7 * M), 'relancer');
+const { gonfle, incident } = require('../src/main/soins'), G = 1073741824, vu = new Map(), ram = { a: 0.7 * G, b: 0.8 * G, c: 0.9 * G, d: 2.4 * G };
+a.equal(gonfle(vu, ram, 90, 1e12), null); a.equal(gonfle(vu, ram, 90, 1e12), null); a.equal(gonfle(vu, ram, 90, 1e12), 'd');
+a.equal(gonfle(vu, ram, 60, 1e12), null); a.equal(gonfle(vu, ram, 90, 1e12, (x) => x !== 'd'), null);
+vu.get('d').fait = 1e12; a.equal(gonfle(vu, ram, 90, 1e12 + 3600e3), null); a.equal(gonfle(vu, ram, 90, 1e12 + 7 * 3600e3), 'd');
+{ const v2 = new Map(), tous = { a: 2 * G, b: 2.1 * G, c: 2.2 * G, d: 2.4 * G }; for (let i = 0; i < 5; i++) a.equal(gonfle(v2, tous, 95, 1e12), null); } // tous lourds : aucun n'est anormal
+a.deepEqual(incident('VPS saturé', 'x'), { cle: 'vps', ok: false }); a.deepEqual(incident('Reconnecté à Vinted', 'P005 pauline est'), { cle: 'vinted:P005', ok: true });
+a.deepEqual(incident('Relance suspendue', 'P006 jade a'), { cle: 'plantage:P006', ok: false }); a.equal(incident('Compte banni à vie', 'P006 jade'), null); a.equal(incident('Proxy hors ligne', 'zzz'), null);
 console.log('SOINS OK');

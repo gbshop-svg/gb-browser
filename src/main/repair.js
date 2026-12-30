@@ -21,6 +21,7 @@ class Repair {
         if (r !== 'ok') { down.push([p, r]); continue; }
         const s = this.st.get(p.id);
         if (s && s.step) { this.d.log(`${this.d.code(p)} : page Vinted réparée`, 'success'); this.note(p, 'Page Vinted réparée', true); }
+        if (this.d.fixed) this.d.fixed(p);
         this.st.delete(p.id);
       }
       // Tout tombe en même temps : c'est Internet ou Vinted, relancer 30 profils ne ferait qu'aggraver

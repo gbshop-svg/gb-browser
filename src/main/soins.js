@@ -30,4 +30,24 @@ function suite(s, malade, now, { attente = 6 * 60e3, entre = 10 * 60e3, etapes =
   if (e === 'prevenir') s.fini = now;
   return e;
 }
-module.exports = { AUTOS, manquantes, mauvaisLiens, suite };
+/** Profil qui gonfle : plus de 1,8 Go, au moins 1,8 fois le profil du milieu, 3 mesures de suite, et la machine manque de RAM (80 %). → le plus lourd, ou null */
+function gonfle(vu, ram, ramPct, now, eligible = () => true) {
+  const l = Object.entries(ram).filter(([, b]) => b > 0), t = l.map(([, b]) => b).sort((a, b) => a - b), milieu = t.length ? t[Math.floor((t.length - 1) / 2)] : 0;
+  for (const id of [...vu.keys()]) if (!(ram[id] > 0)) vu.delete(id);
+  for (const [id, b] of l) { const v = vu.get(id) || { n: 0, fait: 0 }; v.n = b > 1.8 * 1073741824 && b >= 1.8 * milieu ? v.n + 1 : 0; vu.set(id, v); }
+  if (ramPct < 80 || l.length < 3) return null;
+  const c = l.filter(([id]) => { const v = vu.get(id); return v.n >= 3 && now - v.fait > 6 * 3600e3 && eligible(id); }).sort((a, b) => b[1] - a[1])[0];
+  return c ? c[0] : null;
+}
+
+/** Un problème = un seul message Discord, mis à jour. → { cle, ok } ou null (message à part) */
+function incident(titre, texte) {
+  if (titre === 'VPS saturé') return { cle: 'vps', ok: false };
+  if (titre === 'VPS de nouveau fluide') return { cle: 'vps', ok: true };
+  const m = /^(P\d{3,4})\b/.exec(String(texte || '')); if (!m) return null;
+  const F = { vinted: ['À reconnecter à Vinted', 'Reconnecté à Vinted'], auto: ['Automatisation arrêtée', 'Automatisations relancées'], proxy: ['Proxy hors ligne', 'Proxy de nouveau en ligne'], page: ['Profil bloqué', 'Profil débloqué'] };
+  for (const [k, [ko, ok]] of Object.entries(F)) if (titre === ko || titre === ok) return { cle: `${k}:${m[1]}`, ok: titre === ok };
+  if (titre === 'Profil de nouveau stable') return { cle: `plantage:${m[1]}`, ok: true };
+  return ['Profil planté', 'Profil relancé', 'Relance suspendue'].includes(titre) ? { cle: `plantage:${m[1]}`, ok: false } : null;
+}
+module.exports = { gonfle, incident, AUTOS, manquantes, mauvaisLiens, suite };

@@ -1082,7 +1082,7 @@ async function openProfile(id, { force = false, url = null, headless = false, no
       if (!res.ok) {
         log(`${pcode(p)} : proxy hors ligne (${res.error}) — le profil s’ouvre quand même mais n’aura pas Internet`, 'warn');
         notify('Proxy hors ligne', `${pcode(p)} ${p.name} : ${res.error}`);
-      }
+      } else regle('Proxy de nouveau en ligne', `${pcode(p)} ${p.name} : le proxy répond.`);
     }
   }
   const geo = parsed && p.proxyTest && p.proxyTest.ok ? p.proxyTest : null;
@@ -2991,7 +2991,7 @@ async function soignerAutos(list) {
     const s = autosSoin.get(p.id) || {}; autosSoin.set(p.id, s);
     if (bad[p.id] && (busy.has(p.id) || dotbHealBusy)) continue;
     const avant = s.etape, e = soins.suite(s, !!bad[p.id], Date.now());
-    if (!bad[p.id]) { if (avant) { log(`${pcode(p)} : automatisations DotB de nouveau actives`, 'success'); repair.note(p, 'Automatisations DotB relancées', true); } continue; }
+    if (!bad[p.id]) { if (avant) { log(`${pcode(p)} : automatisations DotB de nouveau actives`, 'success'); regle('Automatisations relancées', `${pcode(p)} ${p.name} : tout tourne à nouveau.`); repair.note(p, 'Automatisations DotB relancées', true); } continue; }
     if (!e) continue;
     const quoi = autosDe(bad[p.id]);
     if (e === 'prevenir') { repair.note(p, `Toujours arrêté : ${quoi}`, false); notify('Automatisation arrêtée', `${pcode(p)} ${p.name} : ${quoi}. Relancé puis rouvert, sans succès. Regarde la page DotB de ce profil.`); continue; }
@@ -3057,6 +3057,8 @@ function deRetour(p) {
   log(`${pcode(p)} : reconnecté à Vinted`, 'success'); notify('Reconnecté à Vinted', `${pcode(p)} ${p.name} est de nouveau connecté.${p.dotbAuto ? ' Je relance DotB.' : ''}`);
   if (p.dotbAuto && openSet.has(p.id)) setTimeout(() => runDotbAuto(p.id, { quiet: true }).catch(() => {}), 5000);
 }
+/** Fin d'un problème déjà annoncé : met à jour le message Discord, sans notification Windows. Rien si on n'en avait pas parlé. */
+function regle(titre, texte) { const i = soins.incident(titre, texte); if (i && (incidents || new Set(store.incidents || [])).has(i.cle)) alertOut(titre, texte); }
 function direDeconnecte(p) { p.aReconnecter = new Date().toISOString(); save(); notify('Compte Vinted déconnecté', `${pcode(p)} ${p.name}${p.vinted && p.vinted.login ? ' (' + p.vinted.login + ')' : ''} n’est plus connecté à Vinted.`); }
 
 async function dotbWatch() {
@@ -3108,6 +3110,28 @@ async function ramFraiche(max = 25000) {
     const data = await ramPending; ramCache = { at: Date.now(), data }; broadcast();
   }
   return ramCache.data;
+}
+
+// ── Un profil qui gonfle : on lui fait rendre sa RAM, sinon il est rouvert à un moment calme (un seul à la fois) ──
+const gonfles = new Map(); let gonfleBusy = false, gonfleAt = 0;
+async function soignerGonfle(now = Date.now()) {
+  if (store.settings.autoOptim === false || gonfleBusy || now - gonfleAt < 30 * 60e3) return;
+  const pct = () => 100 * (1 - os.freemem() / os.totalmem());
+  const id = soins.gonfle(gonfles, ramCache.data, pct(), now, (x) => { const p = findProfile(x); return p && openSet.has(x) && !p.sourcing && !p.banned && !busy.has(x) && !launching.has(x) && !noDotbSessions.has(x) && !headlessIds.has(x); });
+  if (!id || nightRunning || dotbHealBusy || openQueue.size || (lot && lot.on)) return;
+  const p = findProfile(id), go = (b) => (b / 1073741824).toFixed(1).replace('.', ',') + ' Go', avant = ramCache.data[id];
+  // une annonce est en train de partir : on attend le prochain passage
+  if (await withPage(p, async (_, pages) => pages.some((x) => EN_PUBLICATION.test(x.url))).catch(() => true)) return;
+  gonfleBusy = true; gonfleAt = now; gonfles.get(id).fait = now;
+  try {
+    await purgeRam(id).catch(() => {}); await sleep(8000);
+    const m = (await ramFraiche(0))[id] || avant;
+    if (m < avant * 0.7) { log(`${pcode(p)} : prenait ${go(avant)} de RAM, descendu à ${go(m)}`, 'success'); return; }
+    if (busy.has(id) || !openSet.has(id)) return;
+    log(`${pcode(p)} : ${go(m)} de RAM, trop par rapport aux autres → je le rouvre`, 'warn');
+    await rouvrirProfil(id);
+    repair.note(p, `Rouvert : il prenait ${go(m)} de RAM`, true);
+  } finally { gonfleBusy = false; }
 }
 
 // ── Profils oubliés : pas un compte de vente, ouverts depuis 2 h sans que rien ne bouge ──
@@ -4206,25 +4230,29 @@ let lastLoad = { cpu: 0, ram: 0 };
 const SITE_ALERTS = ['crash', 'proxy', 'machine', 'recours']; // le reste (ventes, comptes déconnectés, DotB) : le site prévient déjà lui-même
 const siteBase = () => (store.settings.gbUrl || '').replace(/\/+$/, '');
 /** Envoie une alerte par le bot GB. false = pas parti (site pas à jour, injoignable…). */
-async function siteAlert(type, titre, texte) {
+async function siteAlert(type, titre, texte, inc) {
   try {
     const r = await fetch(`${siteBase()}/api/gb/alert`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${store.settings.gbKey}` },
-      body: JSON.stringify({ type, titre, texte: String(texte || ''), machine: os.hostname().slice(0, 40) }), signal: AbortSignal.timeout(15000) });
+      body: JSON.stringify({ type, titre, texte: String(texte || ''), machine: os.hostname().slice(0, 40), ...(inc ? { cle: inc.cle, ok: inc.ok } : {}) }), signal: AbortSignal.timeout(15000) });
     return r.ok || r.status === 429;
   } catch { return false; }
 }
 const alertSeen = new Map();
+let incidents = null; // problèmes annoncés et pas encore réglés (gardés après un redémarrage)
 function alertOut(title, body) {
   const cat = catOf(title);
   if (SITE_ALERTS.includes(cat)) history.event(cat, title, body); // même si l'alerte est coupée : sert au bilan du matin
   const on = { ...DEFAULT_CATS, ...(store.settings.discordCats || {}) }[cat];
   if (!on) return;
   if (!store.settings.gbKey || !siteBase() || !SITE_ALERTS.includes(cat)) { discord.alert(title, body); return; }
+  incidents = incidents || new Set(store.incidents || []);
+  const inc = soins.incident(title, body);
+  if (inc) { if (inc.ok) { if (!incidents.has(inc.cle)) return; incidents.delete(inc.cle); for (const x of alertSeen.keys()) if (soins.incident(...x.split('|'))?.cle === inc.cle) alertSeen.delete(x); } else incidents.add(inc.cle); store.incidents = [...incidents].slice(-80); save(); }
   const k = `${title}|${body}`, now = Date.now();
   for (const [x, t] of alertSeen) if (now - t > 600e3) alertSeen.delete(x);
   if (alertSeen.has(k)) return;
   alertSeen.set(k, now);
-  siteAlert(cat, title, body).then((ok) => { if (!ok) discord.alert(title, body); });
+  siteAlert(cat, title, body, inc).then((ok) => { if (!ok) discord.alert(title, body); });
 }
 /** État du VPS pour le site : processeur, groupes, courbes 24 h. */
 function siteEtat() {
@@ -4376,6 +4404,7 @@ async function softRepair(p, why) {
 const repair = new Repair({
   list: () => (store.settings.autoRepair === false || (nightOn() && inNight()) || lastLoad.cpu >= 90 ? [] : [...openSet].map(findProfile).filter((p) => p && !p.banned && !p.sourcing)),
   probe: probeVinted, soft: softRepair, hard: (p) => doGeste(p, 'relancer'), notify, log, code: pcode,
+  fixed: (p) => { regle('Profil débloqué', `${pcode(p)} ${p.name} : la page Vinted marche à nouveau.`); regle('Profil de nouveau stable', `${pcode(p)} ${p.name} : rouvert, Vinted répond.`); },
 });
 
 /** Mini-écran pour le Mur : l'onglet réellement affiché, sans rien changer dans le profil. */
@@ -5271,7 +5300,7 @@ app.whenReady().then(() => {
   setInterval(() => dotbWatch().catch(() => {}), 180000);
   setInterval(() => repair.tick().then(broadcast).catch(() => {}), 180000);
   setInterval(() => { menageSourcing().catch(() => {}); fermerApresWarm().catch(() => {}); }, 60e3);
-  setInterval(() => { if (openSet.size) ramFraiche(240e3).catch(() => {}); }, 5 * 60e3);
+  setInterval(() => { if (openSet.size) ramFraiche(240e3).then(() => soignerGonfle()).catch(() => {}); }, 5 * 60e3);
   setInterval(() => chercherOublies().catch(() => {}), 10 * 60e3);
   setInterval(() => majDeNuit().catch((e) => { majEnCours = false; log(`Mise à jour de nuit : ${e.message}`, 'warn'); }), 5 * 60e3);
   setTimeout(bilanMajNuit, 60e3);
