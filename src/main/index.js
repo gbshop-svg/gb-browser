@@ -15,6 +15,7 @@ const { CDP } = require('./cdp');
 const warm = require('./warm');
 const FP = require('./fingerprint');
 const { Guardian } = require('./guardian');
+const { VintedWatch } = require('./vinted-watch');
 const soins = require('./soins');
 const dotbauto = require('./dotbauto');
 const winicon = require('./winicon');
@@ -1145,6 +1146,7 @@ async function openProfile(id, { force = false, url = null, headless = false, no
 }
 
 const guardians = new Map();   // id -> Guardian
+const vintedWatches = new Map(); // id -> VintedWatch (mouchard rate-limit Vinted, 31/12)
 const visible = new Set();     // profils ouverts avec fenêtre (pas les lancements en arrière-plan)
 const userClosed = new Set();  // fermetures demandées (pas des plantages)
 const crashLog = new Map();    // id -> [horodatages des relances]
@@ -1188,6 +1190,12 @@ async function afterLaunch(id, pages, geo) {
       guardians.set(id, g);
     } catch (e) { log(`${pcode(p)} : empreinte / blocage WebRTC non appliqués — ${e.message}`, 'error'); }
   }
+  // 1bis) Mouchard rate-limit Vinted : scanne les pages vinted.fr et logge le texte exact
+  // quand Vinted montre « trop rapide / patientez / 429… ». Aucune action, juste détection.
+  try {
+    const vw = await new VintedWatch(portOf(p), { log: (m, lvl) => log(`${pcode(p)} : ${m}`, lvl || 'warn') }).start();
+    vintedWatches.set(id, vw);
+  } catch (e) { log(`${pcode(p)} : mouchard Vinted non démarré — ${e.message}`, 'warn'); }
   // 2) Ouverture des pages de démarrage dans des onglets créés par GB,
   //    puis fermeture des onglets vides restants (about:blank, nouvel onglet…)
   const c = await CDP.forPort(portOf(p));
@@ -1307,6 +1315,8 @@ async function onProfileGone(id) {
   const p = findProfile(id);
   const g = guardians.get(id);
   if (g) { g.stop(); guardians.delete(id); }
+  const vw = vintedWatches.get(id);
+  if (vw) { vw.stop(); vintedWatches.delete(id); }
   if (!p || !visible.has(id)) return;
   visible.delete(id);
   if (userClosed.has(id)) return;
