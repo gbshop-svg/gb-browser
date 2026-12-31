@@ -1147,6 +1147,10 @@ async function openProfile(id, { force = false, url = null, headless = false, no
 
 const guardians = new Map();   // id -> Guardian
 const vintedWatches = new Map(); // id -> VintedWatch (mouchard rate-limit Vinted, 31/12)
+// Cooldown rate-limit Vinted : quand VintedWatch voit la page officielle « You are rate limited »,
+// on pose une pause de 2 h sur ce profil pendant laquelle DotB et le warm ne se lancent pas.
+const vintedRateLimit = new Map(); // id -> expireAt (timestamp)
+const RATE_COOLDOWN_MS = 2 * 60 * 60_000;
 const visible = new Set();     // profils ouverts avec fenêtre (pas les lancements en arrière-plan)
 const userClosed = new Set();  // fermetures demandées (pas des plantages)
 const crashLog = new Map();    // id -> [horodatages des relances]
@@ -1190,10 +1194,21 @@ async function afterLaunch(id, pages, geo) {
       guardians.set(id, g);
     } catch (e) { log(`${pcode(p)} : empreinte / blocage WebRTC non appliqués — ${e.message}`, 'error'); }
   }
-  // 1bis) Mouchard rate-limit Vinted : scanne les pages vinted.fr et logge le texte exact
-  // quand Vinted montre « trop rapide / patientez / 429… ». Aucune action, juste détection.
+  // 1bis) Mouchard rate-limit Vinted : scanne les pages vinted.fr, logge le texte exact
+  // et — si la page officielle « You are rate limited » est vue — stoppe DotB,
+  // pose un cooldown de 2 h et notifie.
   try {
-    const vw = await new VintedWatch(portOf(p), { log: (m, lvl) => log(`${pcode(p)} : ${m}`, lvl || 'warn') }).start();
+    const vw = await new VintedWatch(portOf(p), {
+      log: (m, lvl) => log(`${pcode(p)} : ${m}`, lvl || 'warn'),
+      onRateLimit: async ({ url, extrait, reseau }) => {
+        const already = vintedRateLimit.get(id) || 0;
+        vintedRateLimit.set(id, Date.now() + RATE_COOLDOWN_MS);
+        if (already > Date.now()) return; // cooldown déjà en cours, on ne refait pas l'arrêt
+        log(`${pcode(p)} : ⛔ rate-limit Vinted confirmé${reseau ? ' (HTTP 429)' : ''} — DotB stoppé, pause 2 h · ${url.slice(0, 120)}`, 'error');
+        await stopDotbAuto(id).catch(() => {});
+        try { notify('Vinted rate-limit', `${pcode(p)} ${p.name} : Vinted a bloqué l'accès pour cet ordinateur. DotB stoppé, pause de 2 h.${extrait ? '\n« ' + extrait + ' »' : ''}`); } catch {}
+      },
+    }).start();
     vintedWatches.set(id, vw);
   } catch (e) { log(`${pcode(p)} : mouchard Vinted non démarré — ${e.message}`, 'warn'); }
   // 2) Ouverture des pages de démarrage dans des onglets créés par GB,
@@ -1260,6 +1275,12 @@ async function runDotbAuto(id, { force = false, quiet = false } = {}) {
   if (!p || !(await portAlive(portOf(p)))) return { ok: false, error: 'Profil fermé' };
   // 2.9.90 : DotB ne démarre jamais sur un profil banni (mode recours only)
   if (p.banned) return { ok: false, error: 'Profil banni à vie — DotB désactivé' };
+  // 31/12 : cooldown rate-limit Vinted (2 h après détection de « You are rate limited »)
+  const rl = vintedRateLimit.get(id) || 0;
+  if (rl > Date.now() && !force) {
+    const min = Math.ceil((rl - Date.now()) / 60_000);
+    return { ok: false, error: `Vinted rate-limit détecté — attendre ${min} min avant de relancer DotB` };
+  }
   // 2.9.53 (Raphaël : « la prudence ne doit pas empêcher DotB de se lancer ») — en prudence, DotB démarre quand même
   // (pont + commandes + Smart Agent) ; seuls les messages aux likes restent coupés. Les publications, elles, sont
   // bloquées côté GB SHOP pendant la pause.
@@ -1317,6 +1338,8 @@ async function onProfileGone(id) {
   if (g) { g.stop(); guardians.delete(id); }
   const vw = vintedWatches.get(id);
   if (vw) { vw.stop(); vintedWatches.delete(id); }
+  // On NE purge PAS vintedRateLimit à la fermeture : le rate-limit est lié à la machine (fingerprint + IP),
+  // fermer puis rouvrir le profil ne le lève pas. Le cooldown reste actif tant qu'il n'est pas expiré.
   if (!p || !visible.has(id)) return;
   visible.delete(id);
   if (userClosed.has(id)) return;
@@ -1389,9 +1412,15 @@ function giveFocusBack(bundleId) {
   try { require('child_process').execFile('open', ['-b', bundleId], () => {}); } catch {}
 }
 
-async function warmProfile(id, { intensity: forced, closeAfter = false, focus = '', minutes = 0 } = {}) {
+async function warmProfile(id, { intensity: forced, closeAfter = false, focus = '', minutes = 0, force = false } = {}) {
   const p = findProfile(id);
   if (!p) return { ok: false, error: 'Profil introuvable' };
+  // 31/12 : cooldown rate-limit Vinted — on ne va pas rebalader sur Vinted alors qu'on vient d'être rate-limité
+  const rl = vintedRateLimit.get(id) || 0;
+  if (rl > Date.now() && !force) {
+    const min = Math.ceil((rl - Date.now()) / 60_000);
+    return { ok: false, error: `Vinted rate-limit détecté — attendre ${min} min avant un nouveau warm` };
+  }
   // DotB en train de démarrer dans ce profil : on attend qu'il ait fini (1 min 30 max) au lieu de refuser le warm.
   for (let i = 0; i < 45 && String(busy.get(id) || '').startsWith('Démarrage DotB'); i++) await sleep(2000);
   if (busy.has(id)) return { ok: false, error: 'Une action est déjà en cours sur ce profil' };

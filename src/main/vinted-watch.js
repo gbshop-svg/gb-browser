@@ -33,13 +33,20 @@ const WATCH_SCRIPT = `(() => {
 
 const INJECT_IF_VINTED = `if (/(^|\\.)vinted\\.fr$/.test(location.hostname)) { ${WATCH_SCRIPT} }`;
 
+// Page Vinted officielle de rate-limit (vue le 31/12 par Raphaël) :
+// « You are rate limited — We are sorry, but access to this site is blocked for this computer, due to too many requests. »
+// Quand on voit ce texte précis, on déclenche une action (pas juste un log).
+const RATE_LIMIT_PAGE_RE = /you are rate limited|blocked for this computer|too many requests/i;
+
 class VintedWatch {
-  constructor(port, { log }) {
+  constructor(port, { log, onRateLimit }) {
     this.port = port;
     this.log = log || (() => {});
+    this.onRateLimit = onRateLimit || (() => {}); // appelé 1x par incident (anti-spam 5 min)
     this.cdp = null;
     this.closed = false;
     this.seen = new Map(); // anti-spam : clé (url+extrait) -> dernier timestamp
+    this.lastAction = 0;    // anti-spam action auto : 1x / 5 min max
   }
 
   async start() {
@@ -74,7 +81,14 @@ class VintedWatch {
     if ((this.seen.get(key) || 0) > now - 60000) return; // 1 fois par minute max
     this.seen.set(key, now);
     const host = (() => { try { return new URL(info.u).hostname; } catch { return ''; } })();
-    this.log(`⚠ Vinted rate-limit${extra ? ' ' + extra : ''} · ${host} · ${info.u.slice(0, 120)} — « ${info.e || ''} »`, 'warn');
+    this.log(`⚠ Vinted rate-limit${extra ? ' ' + extra : ''} · ${host} · ${(info.u || '').slice(0, 120)} — « ${info.e || ''} »`, 'warn');
+    // Action auto UNIQUEMENT pour la page officielle « You are rate limited »
+    // (les autres matches peuvent être du texte dans un article et ne doivent pas tout arrêter)
+    if (RATE_LIMIT_PAGE_RE.test(info.e || '') || extra === '[réseau]') {
+      if (now - this.lastAction < 5 * 60_000) return;
+      this.lastAction = now;
+      try { this.onRateLimit({ url: info.u || '', extrait: info.e || '', reseau: extra === '[réseau]' }); } catch (e) { this.log(`action rate-limit échouée — ${e.message}`, 'warn'); }
+    }
   }
 
   async onConsole(m) {
