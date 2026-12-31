@@ -597,12 +597,14 @@ function pageHealthScore() {
       ${tile('fragile', 'Fragiles', counts.fragile, '35 à 54', 'var(--orange)')}
       ${tile('critique', 'Critiques', counts.critique, 'moins de 35', 'var(--red)')}
       ${tile('advised', 'Prudence conseillée', counts.advised, 'pas encore posée', 'var(--red)')}
-      ${tile('prudence', 'Prudence en cours', counts.prudence, 'DotB en pause', 'var(--orange)')}
+      ${tile('prudence', 'Prudence en cours', counts.prudence, 'publications en pause', 'var(--orange)')}
       ${tile('ferme', 'Fermés par Vinted', counts.ferme, 'comptes en fin de vie', '#9ca3af')}
     </div>
     <div class="card"><div class="setrow" style="border-top:none">
-      <div class="st"><b>Prudence automatique de 48 h après une restriction</b><span>Dès qu’une restriction est repérée (bandeau Vinted, message de l’équipe Vinted via DotB, ou signalée par toi), GB arrête les automatisations DotB du compte et ne les relance qu’à la fin des 48 h. Les ventes et messages déjà reçus ne sont pas touchés.</span></div>
-      <div class="toggle ${d.settings.autoPrudence !== false ? 'on' : ''}" data-act="tg-setting" data-k="autoPrudence"></div></div></div>
+      <div class="st"><b>Prudence automatique de 48 h après une restriction</b><span>Dès qu’une restriction est repérée (bandeau Vinted, message de l’équipe Vinted via DotB, ou signalée par toi), les publications du compte sont en pause pendant 48 h. DotB reste actif.</span></div>
+      <div class="toggle ${d.settings.autoPrudence !== false ? 'on' : ''}" data-act="tg-setting" data-k="autoPrudence"></div></div>
+      <div class="setrow"><div class="st"><b>Garder les messages aux likes pendant la prudence</b><span>Coupé : GB arrête seulement les messages aux likes pendant ces 48 h.</span></div>
+      <div class="toggle ${d.settings.likesPrudence !== false ? 'on' : ''}" data-act="tg-setting" data-k="likesPrudence"></div></div></div>
     ${morningCard()}
     ${todo.length ? `<div class="card"><div class="card-head"><div><h3>Comptes à traiter</h3><div class="hs">les plus fragiles d’abord</div></div></div>
       ${todo.map((p) => { const h = H(p); const L = LEVELS[h.level]; return `<div class="setrow"><div style="width:34px">${avatar(p)}</div><div class="st"><b>${esc(p.name)} <span class="pill ${L.cls}">${L.label} · ${h.score}</span></b><span>${esc(h.advice)}</span></div>
@@ -1533,7 +1535,7 @@ function sheetModal(p) {
         <button class="btn sm" id="sh-radd">${ic('plus')}Signaler</button></div></div>
     <div class="field"><label>Prudence ${p.prudenceOn ? `— en cours jusqu’à ${new Date(p.prudence.until).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' })}` : ''}</label>
       <div class="inline"><button class="btn sm" data-ph="24">Prudence 24 h</button><button class="btn sm" data-ph="48">Prudence 48 h</button>${p.prudenceOn ? '<button class="btn sm danger" data-ph="0">Lever la prudence</button>' : ''}</div>
-      <div class="hint">Pendant la prudence, GB arrête les automatisations DotB de ce compte et ne les relance pas.</div></div>
+      <div class="hint">Pendant la prudence, les publications de ce compte sont en pause. DotB reste actif.</div></div>
   `, `<button class="btn" data-close>Fermer</button><button class="btn primary" id="sh-save">Enregistrer la fiche</button>`, true);
   $('#sh-save', ov).addEventListener('click', async () => {
     await gb.invoke('health:sheet', p.id, { origin: $('#sh-origin', ov).value, createdOn: $('#sh-created', ov).value, notes: $('#sh-notes', ov).value, closedByVinted: $('#sh-closed', ov).checked });

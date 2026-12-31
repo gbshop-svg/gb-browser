@@ -1255,7 +1255,8 @@ async function runDotbAuto(id, { force = false, quiet = false } = {}) {
   // 2.9.53 (Raphaël : « la prudence ne doit pas empêcher DotB de se lancer ») — en prudence, DotB démarre quand même
   // (pont + commandes + Smart Agent) ; seuls les messages aux likes restent coupés. Les publications, elles, sont
   // bloquées côté GB SHOP pendant la pause.
-  const prud = prudenceActive(p) && !force;
+  // 31/12 (Raphaël : « en prudence il doit laisser les likes ») — les likes restent actifs, sauf si le réglage dit de les couper.
+  const prud = store.settings.likesPrudence === false && prudenceActive(p) && !force;
   if (prud) log(`${pcode(p)} : en prudence jusqu’à ${new Date(p.prudence.until).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' })} — DotB lancé sans les messages aux likes`, 'warn');
   if (!store.extensions.find((e) => e.webstoreId === DOTB_EXT_ID && e.enabled)) return { ok: false, error: 'Extension DotB non installée ou désactivée' };
   if (noDotbSessions.has(id)) return { ok: false, error: 'Profil ouvert pour le warm (sans DotB) : rouvre-le pour lancer DotB' };
@@ -2303,7 +2304,7 @@ async function scheduler() {
     for (const p of store.profiles) {
       if (p.prudence && Date.parse(p.prudence.until) <= now) {
         log(`${pcode(p)} : fin de la prudence`, 'success');
-        notify('Fin de la prudence', `${pcode(p)} ${p.name} : les automatisations DotB peuvent reprendre.`);
+        notify('Fin de la prudence', `${pcode(p)} ${p.name} : les publications peuvent reprendre.`);
         p.prudence = null; save(); broadcast();
         if (p.dotbAuto && openSet.has(p.id)) runDotbAuto(p.id).catch(() => {});
       }
@@ -2426,8 +2427,9 @@ function setPrudence(p, hours, auto = false, reason = '') {
   // 2.9.56 (Raphaël : « en restriction, DotB doit rester actif, c'est juste les publications ») — on coupe seulement les
   // messages aux likes : DotB est arrêté puis relancé tout de suite avec pont + commandes + Smart Agent. Les publications
   // restent bloquées côté GB SHOP pendant la pause.
-  log(`${pcode(p)} : prudence ${Math.round(hours)} h${reason ? ' — ' + reason : ''} (DotB reste actif, publications en pause, likes coupés)`, 'warn');
+  log(`${pcode(p)} : prudence ${Math.round(hours)} h${reason ? ' — ' + reason : ''} (DotB reste actif, publications en pause${store.settings.likesPrudence === false ? ', likes coupés' : ''})`, 'warn');
   save(); broadcast();
+  if (store.settings.likesPrudence !== false) return; // les likes continuent : inutile de couper DotB pour le relancer
   (async () => {
     await stopDotbAuto(p.id).catch(() => {});
     await sleep(8000);
@@ -2982,7 +2984,7 @@ async function soignerAutos(list) {
     if (!p.dotbStartedAt || Date.now() - Date.parse(p.dotbStartedAt) < 5 * 60e3) continue; // vient de démarrer
     const a = list.find((x) => String(x.id) === String(p.dotbAccountId)); if (!a || !a.bridge || !a.bridge.connected) continue;
     if (p.autosVoulu && p.autosVoulu.length) { const v = p.autosVoulu.filter((k) => (a.bridge.automations || []).every((x) => x.key !== k || x.state !== 'running')); if (v.length !== p.autosVoulu.length) { p.autosVoulu = v; save(); } } // remise en marche à la main : de nouveau surveillée
-    vus.push(p); const m = soins.manquantes(a.bridge, { prudence: prudenceActive(p), voulu: p.autosVoulu || [] }); if (m.length) bad[p.id] = m;
+    vus.push(p); const m = soins.manquantes(a.bridge, { prudence: store.settings.likesPrudence === false && prudenceActive(p), voulu: p.autosVoulu || [] }); if (m.length) bad[p.id] = m;
   }
   autosBad = bad; broadcast();
   const n = Object.keys(bad).length;
@@ -4471,7 +4473,7 @@ async function softRepair(p, why) {
     if (t) await c.send('Target.closeTarget', { targetId: t.targetId }).catch(() => {});
   });
   await sleep(6000);
-  if (p.dotbAuto && !prudenceActive(p)) await runDotbAuto(p.id, { quiet: true });
+  if (p.dotbAuto) await runDotbAuto(p.id, { quiet: true });
 }
 const repair = new Repair({
   list: () => (store.settings.autoRepair === false || (nightOn() && inNight()) || lastLoad.cpu >= 90 ? [] : soins.parVentes([...openSet].map(findProfile).filter((p) => p && !p.banned && !p.sourcing), store.ventes)),
@@ -5179,7 +5181,7 @@ function setupIPC() {
 
   // Paramètres
   handle('settings:save', (data = {}) => {
-    const allowed = ['browserPath', 'browserEngine', 'profilesDir', 'startUrl', 'gbUrl', 'theme', 'dotbToken', 'proxyTimeout', 'warmIntensity', 'warmPaused', 'closeWelcome', 'scalencyDir', 'startUrls', 'fpEnabled', 'notify', 'ecoRam', 'lightMode', 'uiPriority', 'closeToTray', 'autoWarm', 'allow3pCookies', 'autoPrudence', 'memorySaver', 'autoUpdate', 'morningCheck', 'pubAlert', 'gbKey', 'vintedIcon', 'shieldsOffVinted', 'autoStart', 'nightlyRestart', 'shieldsOffAll', 'nightShein', 'autoRaise', 'dotbRange', 'nightWarm', 'sourcingEdge', 'recoursUrl', 'recoursTemplate', 'autoRepair', 'autoOptim', 'majNuit', 'ventesDabord', 'heuresVente', 'ongletsAuto'];
+    const allowed = ['browserPath', 'browserEngine', 'profilesDir', 'startUrl', 'gbUrl', 'theme', 'dotbToken', 'proxyTimeout', 'warmIntensity', 'warmPaused', 'closeWelcome', 'scalencyDir', 'startUrls', 'fpEnabled', 'notify', 'ecoRam', 'lightMode', 'uiPriority', 'closeToTray', 'autoWarm', 'allow3pCookies', 'autoPrudence', 'memorySaver', 'autoUpdate', 'morningCheck', 'pubAlert', 'gbKey', 'vintedIcon', 'shieldsOffVinted', 'autoStart', 'nightlyRestart', 'shieldsOffAll', 'nightShein', 'autoRaise', 'dotbRange', 'nightWarm', 'sourcingEdge', 'recoursUrl', 'recoursTemplate', 'autoRepair', 'autoOptim', 'majNuit', 'ventesDabord', 'heuresVente', 'ongletsAuto', 'likesPrudence'];
     for (const k of allowed) if (k in data) store.settings[k] = data[k];
     if ('profilesDir' in data) {
       store.settings.profilesDir = data.profilesDir || DEFAULT_PROFILES_DIR;
