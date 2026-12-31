@@ -3035,7 +3035,8 @@ async function soignerVinted(id) {
 const VINTED_CONNEXION = 'https://www.vinted.fr/member/signup/select_type';
 async function rechargerVinted(p) {
   await withPage(p, async (c, pages) => {
-    const t = pages.find((x) => /^https:\/\/www\.vinted\.[a-z.]+\//.test(x.url) && !/\/items\/(new|\d+\/edit)/.test(x.url)); if (!t) return;
+    if (pages.some((x) => EN_PUBLICATION.test(x.url))) return;
+    const t = pages.find((x) => /^https:\/\/www\.vinted\.[a-z.]+\//.test(x.url)); if (!t) return;
     const { sessionId } = await c.send('Target.attachToTarget', { targetId: t.targetId, flatten: true });
     await c.send('Page.reload', {}, sessionId, 15000);
   });
@@ -3055,13 +3056,13 @@ function aReconnecter(p) {
 }
 /** Vinted confirme la connexion : on l'annonce et DotB redémarre. */
 function deRetour(p) {
-  delete p.aReconnecter; save(); broadcast();
-  log(`${pcode(p)} : reconnecté à Vinted`, 'success'); notify('Reconnecté à Vinted', `${pcode(p)} ${p.name} est de nouveau connecté.${p.dotbAuto ? ' Je relance DotB.' : ''}`);
-  if (p.dotbAuto && openSet.has(p.id)) setTimeout(() => runDotbAuto(p.id, { quiet: true }).catch(() => {}), 5000);
+  const long = Date.now() - Date.parse(p.aReconnecter) > 10 * 60e3; delete p.aReconnecter; save(); broadcast();
+  log(`${pcode(p)} : reconnecté à Vinted`, 'success'); regle('Reconnecté à Vinted', `${pcode(p)} ${p.name} est de nouveau connecté.${long && p.dotbAuto ? ' Je relance DotB.' : ''}`);
+  if (long && p.dotbAuto && openSet.has(p.id)) setTimeout(() => runDotbAuto(p.id, { quiet: true }).catch(() => {}), 5000);
 }
 /** Fin d'un problème déjà annoncé : met à jour le message Discord, sans notification Windows. Rien si on n'en avait pas parlé. */
 function regle(titre, texte) { const i = soins.incident(titre, texte); if (i && (incidents || new Set(store.incidents || [])).has(i.cle)) alertOut(titre, texte); }
-function direDeconnecte(p) { p.aReconnecter = new Date().toISOString(); save(); notify('Compte Vinted déconnecté', `${pcode(p)} ${p.name}${p.vinted && p.vinted.login ? ' (' + p.vinted.login + ')' : ''} n’est plus connecté à Vinted.`); }
+function direDeconnecte(p) { p.aReconnecter = new Date().toISOString(); save(); notify('À reconnecter à Vinted', `${pcode(p)} ${p.name}${p.vinted && p.vinted.login ? ' (' + p.vinted.login + ')' : ''} n’est plus connecté à Vinted.`); }
 
 async function dotbWatch() {
   if (!store.settings.dotbToken) return;
@@ -3225,6 +3226,7 @@ async function vintedApiCheck(port) {
   } finally { c.close(); }
 }
 
+const vintedDoute = new Map(); // id → { n, at } : 401 pas encore confirmés
 async function refreshVinted(id) {
   const p = findProfile(id);
   if (!p || p.sourcing) return null; // profil Sourcing : pas de compte Vinted, on ne va pas sur Vinted
@@ -3238,6 +3240,16 @@ async function refreshVinted(id) {
       res = { logged: null, how: hasCookie ? 'cookie' : 'cookie absent (à confirmer)' };
     }
     const prev = p.vinted || {};
+    // 31/12 : environ une fois par heure, la session courte de Vinted expire et l'API répond 401 quelques minutes, le temps qu'elle se renouvelle.
+    // On ne croit à une déconnexion qu'après 3 réponses de suite sur 9 minutes ; à la 2e, la page Vinted est rechargée.
+    if (res.logged !== false) { if (res.logged) vintedDoute.delete(id); }
+    else if (prev.logged !== false && (prev.login || p.dotbAccountId)) {
+      const d = vintedDoute.get(id) || { n: 0, at: Date.now() }; d.n++; vintedDoute.set(id, d);
+      if (d.n < 3 || Date.now() - d.at < 9 * 60e3) {
+        if (d.n === 2 && openSet.has(id) && !busy.has(id)) rechargerVinted(p).catch(() => {});
+        return prev.logged === undefined ? null : prev.logged;
+      }
+    }
     p.vinted = { logged: res.logged, login: res.login || (res.logged === null ? prev.login : '') || '', how: res.how, at: new Date().toISOString() };
     if (p.vinted.login && !p.dotbAccountId) setTimeout(() => autoLinkDotb(), 0);
     if (p.vinted.logged === true && p.aReconnecter) deRetour(p);
@@ -4174,10 +4186,10 @@ async function gererPlace(now = Date.now()) {
   if (ramHaute >= 5) { // 5 minutes de suite
     const p = soins.aSacrifier([...openSet].map(findProfile).filter((x) => x && !x.sourcing && !x.banned && visible.has(x.id) && !busy.has(x.id)), store.ventes, now, ramCache.data);
     if (!p || await withPage(p, async (_, pages) => pages.some((x) => EN_PUBLICATION.test(x.url))).catch(() => true)) return;
-    placeAt = now; ramHaute = 0; store.fermesRam = [...l, p.id]; save();
+    placeAt = now; ramHaute = 0; store.fermesRam = p.dotbAuto ? [...l, p.id] : l; save(); // sans DotB (compte neuf après son warm), pas besoin de le rouvrir
     await closeProfile(p.id, { quiet: true, keepInList: true }).catch(() => {});
     log(`${pcode(p)} ${p.name} : fermé pour faire de la place (RAM ${Math.round(pct)} %, aucune vente en 30 jours)`, 'warn');
-    notify('Fermé pour la RAM', `${pcode(p)} ${p.name} : la RAM était à ${Math.round(pct)} % et ce compte n’a rien vendu en 30 jours. Il rouvrira quand il y aura de la place.`);
+    notify('Fermé pour la RAM', `${pcode(p)} ${p.name} : la RAM était à ${Math.round(pct)} % et ce compte n’a rien vendu en 30 jours. ${p.dotbAuto ? 'Il rouvrira quand il y aura de la place.' : 'Tu peux le rouvrir quand tu veux.'}`);
     gbPushSoon();
   } else if (ramBasse >= 15 && l.length) { // de la place depuis 15 minutes : un seul revient à la fois
     placeAt = now; ramBasse = 0; const id = trierVentes(l)[0]; store.fermesRam = l.filter((x) => x !== id); save();
@@ -4311,6 +4323,36 @@ async function withPage(p, fn) {
 /** Sourcing : l'extension laisse des pages ouvertes, chacune garde sa RAM. On ferme les finies, 3 onglets au plus restent. */
 const ongletsVus = new Map();
 let menageBusy = false;
+// ── Onglets en trop des comptes de vente ──
+const ongletsComptes = new Map(); let menageComptesBusy = false;
+const EN_MARCHE = "[...document.querySelectorAll('button')].filter((b) => /^(arrêter|stop)\\b/i.test((b.innerText || '').trim())).length";
+async function menageComptes() {
+  if (menageComptesBusy || store.settings.ongletsAuto === false) return;
+  menageComptesBusy = true;
+  try {
+    for (const id of [...ongletsComptes.keys()]) if (!openSet.has(id)) ongletsComptes.delete(id);
+    for (const id of [...openSet]) {
+      const p = findProfile(id);
+      if (!p || !p.dotbAuto || p.sourcing || p.banned || p.aReconnecter || busy.has(id) || launching.has(id) || noDotbSessions.has(id) || headlessIds.has(id) || !visible.has(id)) continue;
+      if (!p.dotbStartedAt || Date.now() - Date.parse(p.dotbStartedAt) < 4 * 60e3) continue; // DotB ouvre encore ses pages
+      const vus = ongletsComptes.get(id) || new Map(); ongletsComptes.set(id, vus);
+      await withPage(p, async (c, pages) => {
+        if (pages.length <= 2) return;
+        const l = [];
+        for (const t of pages) {
+          const { sessionId } = await c.send('Target.attachToTarget', { targetId: t.targetId, flatten: true }, undefined, 3000);
+          const v = await c.send('Runtime.evaluate', { expression: `({ v: document.visibilityState, n: ${menage.DOTB.test(t.url) ? EN_MARCHE : 0} })`, returnByValue: true }, sessionId, 2500).catch(() => null);
+          await c.send('Target.detachFromTarget', { sessionId }, undefined, 2000).catch(() => {});
+          const x = v && v.result && v.result.value;
+          l.push({ id: t.targetId, url: t.url, visible: !x || x.v === 'visible', actifs: x ? x.n : 1 }); // pas de réponse : dans le doute, on garde
+        }
+        if (busy.has(id)) return;
+        let n = 0; for (const x of menage.surplus(l, vus, Date.now())) await c.send('Target.closeTarget', { targetId: x }, undefined, 3000).then(() => n++).catch(() => {});
+        if (n) { log(`${pcode(p)} : ${n} onglet${n > 1 ? 's' : ''} inutile${n > 1 ? 's' : ''} fermé${n > 1 ? 's' : ''}`, 'info'); await bringDotbFront(c).catch(() => {}); }
+      }).catch(() => {});
+    }
+  } finally { menageComptesBusy = false; }
+}
 async function menageSourcing() {
   const p = sourcingProfile();
   if (!p || !openSet.has(p.id) || busy.has(p.id) || launching.has(p.id) || menageBusy) return 0;
@@ -5136,7 +5178,7 @@ function setupIPC() {
 
   // Paramètres
   handle('settings:save', (data = {}) => {
-    const allowed = ['browserPath', 'browserEngine', 'profilesDir', 'startUrl', 'gbUrl', 'theme', 'dotbToken', 'proxyTimeout', 'warmIntensity', 'warmPaused', 'closeWelcome', 'scalencyDir', 'startUrls', 'fpEnabled', 'notify', 'ecoRam', 'lightMode', 'uiPriority', 'closeToTray', 'autoWarm', 'allow3pCookies', 'autoPrudence', 'memorySaver', 'autoUpdate', 'morningCheck', 'pubAlert', 'gbKey', 'vintedIcon', 'shieldsOffVinted', 'autoStart', 'nightlyRestart', 'shieldsOffAll', 'nightShein', 'autoRaise', 'dotbRange', 'nightWarm', 'sourcingEdge', 'recoursUrl', 'recoursTemplate', 'autoRepair', 'autoOptim', 'majNuit', 'ventesDabord', 'heuresVente'];
+    const allowed = ['browserPath', 'browserEngine', 'profilesDir', 'startUrl', 'gbUrl', 'theme', 'dotbToken', 'proxyTimeout', 'warmIntensity', 'warmPaused', 'closeWelcome', 'scalencyDir', 'startUrls', 'fpEnabled', 'notify', 'ecoRam', 'lightMode', 'uiPriority', 'closeToTray', 'autoWarm', 'allow3pCookies', 'autoPrudence', 'memorySaver', 'autoUpdate', 'morningCheck', 'pubAlert', 'gbKey', 'vintedIcon', 'shieldsOffVinted', 'autoStart', 'nightlyRestart', 'shieldsOffAll', 'nightShein', 'autoRaise', 'dotbRange', 'nightWarm', 'sourcingEdge', 'recoursUrl', 'recoursTemplate', 'autoRepair', 'autoOptim', 'majNuit', 'ventesDabord', 'heuresVente', 'ongletsAuto'];
     for (const k of allowed) if (k in data) store.settings[k] = data[k];
     if ('profilesDir' in data) {
       store.settings.profilesDir = data.profilesDir || DEFAULT_PROFILES_DIR;
@@ -5328,7 +5370,7 @@ app.whenReady().then(() => {
   setTimeout(() => scheduler().catch(() => {}), 20000);
   setInterval(() => dotbWatch().catch(() => {}), 180000);
   setInterval(() => repair.tick().then(broadcast).catch(() => {}), 180000);
-  setInterval(() => { menageSourcing().catch(() => {}); fermerApresWarm().catch(() => {}); }, 60e3);
+  setInterval(() => { menageSourcing().catch(() => {}); menageComptes().catch(() => {}); fermerApresWarm().catch(() => {}); }, 60e3);
   setInterval(() => { if (openSet.size) ramFraiche(240e3).then(() => soignerGonfle()).catch(() => {}); }, 5 * 60e3);
   setInterval(() => chercherOublies().catch(() => {}), 10 * 60e3);
   setInterval(() => majDeNuit().catch((e) => { majEnCours = false; log(`Mise à jour de nuit : ${e.message}`, 'warn'); }), 5 * 60e3);

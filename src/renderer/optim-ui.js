@@ -75,6 +75,7 @@ window.pageOptim = function pageOptim() {
       <div class="card">
         <div class="card-head"><div><h3>Réglages</h3></div></div>
         ${tg('autoOptim', s.autoOptim !== false, 'Optimisation automatique', 'Toutes les 2 h, et dès que le VPS sature : onglets inutiles fermés, RAM rendue si elle manque, réglages vérifiés.')}
+        ${tg('ongletsAuto', s.ongletsAuto !== false, 'Fermer les onglets inutiles', 'Chaque compte garde la page DotB et sa page Vinted. Pages vides, Google et doublons sont fermés, jamais une annonce en cours.')}
         ${tg('ventesDabord', s.ventesDabord !== false, 'Les comptes qui vendent d’abord', 'Ils s’ouvrent et se réparent en premier. Si la RAM est pleine, GB ferme un compte qui n’a rien vendu en 30 jours, puis le rouvre quand il y a de la place.')}
         ${tg('heuresVente', s.heuresVente !== false, 'Heures de vente protégées', 'De 18 h à 23 h : aucune fermeture pour la RAM ni entretien, et les pannes de DotB sont réparées deux fois plus vite.')}
         ${st.defender ? `<div class="setrow"><div class="st"><b>Antivirus plus discret</b><span>Les analyses de Windows Defender visent 20 % du processeur au maximum. La protection reste active.</span></div><div class="toggle ${st.defender.calm ? 'on' : ''}" data-act="opt-def"></div></div>` : ''}
