@@ -74,6 +74,7 @@ const DEFAULT_SETTINGS = {
   theme: 'light',
   proxyTimeout: 8,
   warmIntensity: 'court',
+  warmParallel: 2,          // 31/12 : max N warms simultanés sur la machine (file d'attente locale). Télécommande SaaS « Warmer la sélection ».
   closeWelcome: true,
   scalencyDir: process.platform === 'win32' ? 'C:\\Profiles' : '',
   fpEnabled: true,
@@ -1151,6 +1152,35 @@ const vintedWatches = new Map(); // id -> VintedWatch (mouchard rate-limit Vinte
 // on pose une pause de 2 h sur ce profil pendant laquelle DotB et le warm ne se lancent pas.
 const vintedRateLimit = new Map(); // id -> expireAt (timestamp)
 const RATE_COOLDOWN_MS = 2 * 60 * 60_000;
+// 31/12 — File d'attente des warms (Raphaël, télécommande multi-profils « Warmer la sélection ») :
+// max N warms simultanés par machine (défaut 2). Au-delà, les demandes attendent leur tour.
+// Évite que 10 warms lancés en même temps multiplient les requêtes Vinted et déclenchent le rate-limit.
+const warmInFlight = new Set();   // ids des profils en warm maintenant
+const warmQueue = [];              // [{ id, options }] en attente
+function maxParallelWarm() { return Math.max(1, Math.min(10, store.settings.warmParallel || 2)); }
+function launchNextQueuedWarm() {
+  while (warmInFlight.size < maxParallelWarm() && warmQueue.length) {
+    const next = warmQueue.shift();
+    runQueuedWarm(next.id, next.options).catch(() => {});
+  }
+}
+async function runQueuedWarm(id, options) {
+  warmInFlight.add(id);
+  try { await warmProfile(id, options); }
+  catch (e) { const p = findProfile(id); log(`${p ? pcode(p) : id} : warm ignoré — ${e.message}`, 'warn'); }
+  finally { warmInFlight.delete(id); launchNextQueuedWarm(); }
+}
+/** Enfile un warm, ou le lance tout de suite si un slot est libre. Retourne le statut rapporté au SaaS. */
+function enqueueWarm(id, options) {
+  if (warmInFlight.has(id)) return { ok: false, result: 'déjà en warm' };
+  if (warmQueue.some((q) => q.id === id)) return { ok: false, result: 'déjà en file d\'attente' };
+  if (warmInFlight.size < maxParallelWarm()) {
+    runQueuedWarm(id, options).catch(() => {});
+    return { ok: true, result: `warm lancé (${options.minutes || 10} min)` };
+  }
+  warmQueue.push({ id, options });
+  return { ok: true, result: `warm en file d'attente (${options.minutes || 10} min — position ${warmQueue.length}, ${warmInFlight.size} en cours)` };
+}
 const visible = new Set();     // profils ouverts avec fenêtre (pas les lancements en arrière-plan)
 const userClosed = new Set();  // fermetures demandées (pas des plantages)
 const crashLog = new Map();    // id -> [horodatages des relances]
@@ -2086,8 +2116,19 @@ async function gbCommandsTick() {
               } finally { cdp.close(); }
             }
           } else if (geste === 'warm') {
+            // 31/12 : file d'attente — on rapporte TOUT DE SUITE au SaaS (ne pas attendre le warm,
+            // la télécommande timeout à 2 min sinon). Si trop de warms tournent déjà, on met en file.
+            // 31/12 (Raphaël) : durée paramétrable depuis la télécommande (c.options.minutes : 10, 30 ou 60).
+            // 10 min → focus:'vinted' (partenaires + session Vinted courte). > 10 min → focus:'vintedTimed' (session Vinted longue).
             if (busy.has(p.id)) { result = `profil occupé (${busy.get(p.id)})`; }
-            else { const rr = await warmProfile(p.id, { intensity: 'court', closeAfter: false, focus: 'vinted', minutes: 10 }); ok = !!rr.ok; result = ok ? 'warm lancé (10 min)' : (rr.error || 'erreur warm'); }
+            else {
+              const mins = Math.max(5, Math.min(120, Number((c.options && c.options.minutes) || 10)));
+              const options = mins <= 15
+                ? { intensity: 'court', closeAfter: false, focus: 'vinted', minutes: mins }
+                : { intensity: mins >= 45 ? 'long' : 'normal', closeAfter: false, focus: 'vintedTimed', minutes: mins };
+              const qr = enqueueWarm(p.id, options);
+              ok = qr.ok; result = qr.result;
+            }
           } else if (geste === 'capture') {
             if (!(await portAlive(portOf(p)))) { result = 'profil fermé'; }
             else {
