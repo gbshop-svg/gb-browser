@@ -62,4 +62,10 @@ function aSacrifier(profils, ventes, now, ram = {}) {
 /** 18 h - 23 h : on vend, on ne ferme rien. Juste avant (17 h), on fait de la place plus tôt. */
 const heureVente = (h) => h >= 18 && h < 23;
 const seuilRam = (h) => (heureVente(h) ? Infinity : h === 17 ? 85 : 92);
-module.exports = { parVentes, aSacrifier, heureVente, seuilRam, gonfle, incident, AUTOS, manquantes, mauvaisLiens, suite };
+/** Compte Vinted déconnecté : a-t-on le droit de fermer et rouvrir le profil ? 6 fois par 24 h au plus, 20 min entre deux ; après un échec (vraie déconnexion), 3 h, pour ne pas gêner quelqu'un qui se connecte. */
+function peutRouvrir(s, now) {
+  s.faits = (s.faits || []).filter((t) => now - t < 24 * 3600e3);
+  if (s.faits.length >= 6 || (s.echec && now - s.echec < 3 * 3600e3)) return false;
+  return !s.faits.length || now - s.faits[s.faits.length - 1] >= 20 * 60e3;
+}
+module.exports = { peutRouvrir, parVentes, aSacrifier, heureVente, seuilRam, gonfle, incident, AUTOS, manquantes, mauvaisLiens, suite };

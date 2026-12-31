@@ -3007,32 +3007,37 @@ async function soignerAutos(list) {
   }
 }
 
-// ── Compte Vinted déconnecté : confirmé une 2e fois, puis le profil est fermé et rouvert une fois. Jamais de mot de passe tapé. ──
-const vintedSoin = new Map();
+// ── Compte Vinted déconnecté (3 réponses 401, page déjà rechargée) : le profil est fermé et rouvert. Jamais de mot de passe tapé. ──
+// 31/12 : c'était une fois par jour et par compte ; à la 2e déconnexion GB prévenait sans rien faire (catherinee0121). Règles dans soins.peutRouvrir.
+const vintedSoin = new Map(); // id → { faits: [dates], echec, pub, compte }
+let soinEnCours = false; // un seul profil à la fois : pas dix réouvertures d'un coup
+const soinDe = (id) => { if (!vintedSoin.has(id)) vintedSoin.set(id, { faits: [] }); return vintedSoin.get(id); };
+function soinPermis(p) {
+  return store.settings.autoRepair !== false && openSet.has(p.id) && !headlessIds.has(p.id) && !p.banned && !noDotbSessions.has(p.id) && !launching.has(p.id) && !(nightOn() && inNight())
+    && !(p.lastOpened && Date.now() - Date.parse(p.lastOpened) < 5 * 60e3) && soins.peutRouvrir(soinDe(p.id), Date.now());
+}
 async function soignerVinted(id) {
-  const p = findProfile(id); if (!p || vintedSoin.get(id) === today()) return;
-  vintedSoin.set(id, today()); // une fois par jour et par compte
-  await sleep(60e3);
-  const perdu = () => p.vinted && p.vinted.logged === false;
-  for (let i = 0; i < 20 && busy.has(id); i++) await sleep(30e3);
-  if (!openSet.has(id) || p.banned || (nightOn() && inNight())) return;
-  await refreshVinted(id); if (!perdu()) return;
-  if (busy.has(id)) return aReconnecter(p);
-  const revenu = async (comment) => {
-    await refreshVinted(id); if (!(p.vinted && p.vinted.logged === true)) return false;
-    log(`${pcode(p)} : reconnecté à Vinted (${comment})`, 'success'); repair.note(p, `Reconnecté à Vinted (${comment})`, true); return true;
-  };
-  // 1) souvent, seule la session courte a expiré : recharger la page peut suffire à la renouveler
-  log(`${pcode(p)} : déconnecté de Vinted → je recharge la page`, 'warn');
-  await rechargerVinted(p).catch(() => {}); await sleep(25e3);
-  if (await revenu('page rechargée')) return;
-  if (!openSet.has(id) || busy.has(id)) return aReconnecter(p);
-  // 2) fermeture propre puis réouverture
-  log(`${pcode(p)} : toujours déconnecté → je ferme et rouvre le profil`, 'warn');
-  await rouvrirProfil(id); await sleep(90e3);
-  if (await revenu('profil rouvert')) return;
-  // 3) la page de connexion est laissée prête ; l'utilisateur n'a plus qu'à valider
-  aReconnecter(p); await ouvrirConnexion(p).catch(() => {});
+  const p = findProfile(id); if (!p || soinEnCours || busy.has(id) || !soinPermis(p)) return; // sinon : nouvel essai à la vérification suivante (3 min)
+  soinEnCours = true;
+  try {
+    const s = soinDe(id), perdu = () => !!(p.vinted && p.vinted.logged === false);
+    const publie = await withPage(p, async (c, pages) => pages.some((x) => EN_PUBLICATION.test(x.url))).catch(() => false);
+    if (!publie) delete s.pub; else { s.pub = s.pub || Date.now(); if (Date.now() - s.pub < 20 * 60e3) return; } // annonce en cours : on attend, 20 min au plus
+    if (busy.has(id) || !openSet.has(id) || !perdu()) return;
+    delete s.pub; s.faits.push(Date.now());
+    log(`${pcode(p)} : déconnecté de Vinted → je ferme et rouvre le profil`, 'warn');
+    await rouvrirProfil(id);
+    for (let i = 0; i < 5; i++) { // Vinted met parfois un moment à renouveler la session
+      await sleep(40e3); if (!openSet.has(id)) return;
+      await refreshVinted(id);
+      if (p.vinted && p.vinted.logged === true) { delete s.echec; log(`${pcode(p)} : reconnecté à Vinted (profil rouvert)`, 'success'); repair.note(p, 'Reconnecté à Vinted (profil rouvert)', true); return; }
+    }
+    if (!perdu()) return; // pas de réponse claire : on ne conclut pas
+    s.echec = Date.now();
+    // la page de connexion est laissée prête ; l'utilisateur n'a plus qu'à se connecter
+    if (!p.aReconnecter) aReconnecter(p);
+    await ouvrirConnexion(p).catch(() => {});
+  } finally { soinEnCours = false; }
 }
 const VINTED_CONNEXION = 'https://www.vinted.fr/member/signup/select_type';
 async function rechargerVinted(p) {
@@ -3054,7 +3059,7 @@ async function ouvrirConnexion(p) {
 function aReconnecter(p) {
   p.aReconnecter = new Date().toISOString(); save(); broadcast();
   repair.note(p, 'Déconnecté de Vinted : à reconnecter', false);
-  notify('À reconnecter à Vinted', `${pcode(p)} ${p.name} : rechargé puis rouvert, sans succès. Ouvre ce profil dans GB Browser et connecte-toi, DotB repartira tout seul.`);
+  notify('À reconnecter à Vinted', `${pcode(p)} ${p.name} : fermé puis rouvert, sans succès. Ouvre ce profil dans GB Browser et connecte-toi, DotB repartira tout seul.`);
 }
 /** Vinted confirme la connexion : on l'annonce et DotB redémarre. */
 function deRetour(p) {
@@ -3256,12 +3261,11 @@ async function refreshVinted(id) {
     if (p.vinted.login && !p.dotbAccountId) setTimeout(() => autoLinkDotb(), 0);
     if (p.vinted.logged === true && p.aReconnecter) deRetour(p);
     if (prev.logged !== p.vinted.logged || prev.login !== p.vinted.login) {
-      if (prev.logged !== false && p.vinted.logged === false && (prev.login || p.dotbAccountId)) {
-        const soin = store.settings.autoRepair !== false && openSet.has(id) && !headlessIds.has(id) && !p.banned && !noDotbSessions.has(id) && vintedSoin.get(id) !== today() && !(nightOn() && inNight());
-        if (soin) soignerVinted(id).catch((e) => log(`${pcode(p)} : ${e.message}`, 'warn')); else if (prev.logged === true) direDeconnecte(p);
-      }
+      if (prev.logged === true && p.vinted.logged === false && !soinPermis(p)) direDeconnecte(p); // GB ne peut pas réparer maintenant : il prévient
       save(); broadcast();
     }
+    if (prev.login) soinDe(id).compte = true;
+    if (p.vinted.logged === false && (soinDe(id).compte || p.dotbAccountId)) soignerVinted(id).catch((e) => log(`${pcode(p)} : ${e.message}`, 'warn'));
     return p.vinted.logged;
   } catch { return null; }
 }

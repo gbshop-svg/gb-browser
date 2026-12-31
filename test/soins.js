@@ -24,3 +24,11 @@ a.deepEqual(incident('Profil planté', 'P006 jade a'), { cle: 'plantage:P006', o
   a.equal(aSacrifier(l, V, t).id, 'b'); a.equal(aSacrifier([p('a', '1'), p('d', null), p('e', '9')], V, t), null); a.equal(aSacrifier([p('b', '3', 5)], V, t), null); a.equal(aSacrifier([p('b', '3'), p('z', '4')], V, t, { b: 1, z: 2 }).id, 'z'); a.equal(aSacrifier(l, undefined, t), null);
   a.deepEqual([17, 18, 22, 23].map(heureVente), [false, true, true, false]); a.deepEqual([10, 17, 20].map(seuilRam), [92, 85, Infinity]); }
 console.log('SOINS OK');
+{ // déconnexion Vinted : rouvert à chaque fois, sans boucle
+  const { peutRouvrir } = require('../src/main/soins'), H = 3600e3, t0 = 1e12, x = { faits: [] };
+  a.equal(peutRouvrir(x, t0), true); x.faits.push(t0);
+  a.equal(peutRouvrir(x, t0 + 10 * 60e3), false); a.equal(peutRouvrir(x, t0 + 102 * 60e3), true, 'le cas P070 : 2e déconnexion le même jour');
+  x.echec = t0; a.equal(peutRouvrir(x, t0 + 2 * H), false); a.equal(peutRouvrir(x, t0 + 3 * H), true);
+  delete x.echec; x.faits = [1, 2, 3, 4, 5, 6].map((n) => t0 + n * H); a.equal(peutRouvrir(x, t0 + 8 * H), false); a.equal(peutRouvrir(x, t0 + 26 * H), true);
+  console.log('REOUVERTURE OK');
+}
