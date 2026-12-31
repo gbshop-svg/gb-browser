@@ -13,7 +13,8 @@ const f = aFermer(s, v, 9 * M, 'a0'); assert.ok(!f.includes('panier') && !f.incl
   assert.deepStrictEqual(t([...base, g('b', 'about:blank'), g('g', 'https://www.google.com/')], 3), ['b', 'g']); // la capture du 31/12
   assert.deepStrictEqual(t([...base, g('g', 'https://www.google.com/', { visible: true })], 10), []); assert.deepStrictEqual(t([...base, g('g', 'https://www.google.com/search?q=a')], 10), []);
   assert.deepStrictEqual(t([g('d2', X), ...base], 6), ['d2']); assert.deepStrictEqual(t([g('d2', X, { actifs: 1 }), ...base], 60), []); // doublon où ça tourne : gardé
-  assert.deepStrictEqual(t([...base, g('v2', 'https://www.vinted.fr/'), g('v3', 'https://www.vinted.fr/about?d=j')], 16), ['v2', 'v3']);
+  assert.deepStrictEqual(t([...base, g('v2', 'https://www.vinted.fr/'), g('v3', 'https://www.vinted.fr/about?d=j')], 999), []); // onglets épinglés de DotB
+  assert.deepStrictEqual(t([...base, g('x', 'https://www.exemple.fr/')], 31), ['x']);
   for (const u of ['https://www.vinted.fr/items/new', 'https://www.vinted.fr/items/12/edit']) assert.deepStrictEqual(t([...base, g('p', u), g('b', 'about:blank')], 99), []);
   for (const u of ['https://www.vinted.fr/member/signup/select_type', 'https://www.vinted.fr/checkout?x=1', 'chrome-extension://bbb/popup.html', 'https://app.groupebarbaray.com/']) assert.deepStrictEqual(t([...base, g('p', u)], 99), []);
   assert.deepStrictEqual(t([base[0], g('b', 'about:blank'), g('g', 'https://www.google.fr/')], 99), []); assert.deepStrictEqual(t([base[1], g('b', 'about:blank')], 99), []); // il manque une des deux pages

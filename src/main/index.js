@@ -4324,8 +4324,8 @@ async function withPage(p, fn) {
 const ongletsVus = new Map();
 let menageBusy = false;
 // ── Onglets en trop des comptes de vente ──
-const ongletsComptes = new Map(); let menageComptesBusy = false;
-const EN_MARCHE = "[...document.querySelectorAll('button')].filter((b) => /^(arrêter|stop)\\b/i.test((b.innerText || '').trim())).length";
+const ongletsComptes = new Map(), ongletsDits = new Set(); let menageComptesBusy = false;
+const EN_MARCHE = "[...document.querySelectorAll('button')].filter((b) => /^(arrêter|stop|pause)/i.test((b.innerText || '').trim())).length";
 async function menageComptes() {
   if (menageComptesBusy || store.settings.ongletsAuto === false) return;
   menageComptesBusy = true;
@@ -4346,6 +4346,7 @@ async function menageComptes() {
           const x = v && v.result && v.result.value;
           l.push({ id: t.targetId, url: t.url, visible: !x || x.v === 'visible', actifs: x ? x.n : 1 }); // pas de réponse : dans le doute, on garde
         }
+        if (l.length > 6 && !ongletsDits.has(id)) { ongletsDits.add(id); log(`${pcode(p)} : ${l.length} onglets ouverts (${l.map((x) => x.url.replace(/^https?:\/\/(www\.)?/, '').replace(/^chrome-extension:\/\/[a-p]+/, 'extension').split('#')[0].slice(0, 40)).join(', ')})`, 'info'); }
         if (busy.has(id)) return;
         let n = 0; for (const x of menage.surplus(l, vus, Date.now())) await c.send('Target.closeTarget', { targetId: x }, undefined, 3000).then(() => n++).catch(() => {});
         if (n) { log(`${pcode(p)} : ${n} onglet${n > 1 ? 's' : ''} inutile${n > 1 ? 's' : ''} fermé${n > 1 ? 's' : ''}`, 'info'); await bringDotbFront(c).catch(() => {}); }
