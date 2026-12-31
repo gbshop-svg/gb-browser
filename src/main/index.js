@@ -1149,9 +1149,10 @@ async function openProfile(id, { force = false, url = null, headless = false, no
 const guardians = new Map();   // id -> Guardian
 const vintedWatches = new Map(); // id -> VintedWatch (mouchard rate-limit Vinted, 31/12)
 // Cooldown rate-limit Vinted : quand VintedWatch voit la page officielle « You are rate limited »,
-// on pose une pause de 2 h sur ce profil pendant laquelle DotB et le warm ne se lancent pas.
+// on pose une pause de 10 min sur ce profil pendant laquelle DotB et le warm ne se lancent pas.
+// 31/12 (Raphaël) : 2 h était trop long en pratique — 10 min suffisent côté Vinted.
 const vintedRateLimit = new Map(); // id -> expireAt (timestamp)
-const RATE_COOLDOWN_MS = 2 * 60 * 60_000;
+const RATE_COOLDOWN_MS = 10 * 60_000;
 // 31/12 — File d'attente des warms (Raphaël, télécommande multi-profils « Warmer la sélection ») :
 // max N warms simultanés par machine (défaut 2). Au-delà, les demandes attendent leur tour.
 // Évite que 10 warms lancés en même temps multiplient les requêtes Vinted et déclenchent le rate-limit.
@@ -1226,7 +1227,7 @@ async function afterLaunch(id, pages, geo) {
   }
   // 1bis) Mouchard rate-limit Vinted : scanne les pages vinted.fr, logge le texte exact
   // et — si la page officielle « You are rate limited » est vue — stoppe DotB,
-  // pose un cooldown de 2 h et notifie.
+  // pose un cooldown de 10 min et notifie.
   try {
     const vw = await new VintedWatch(portOf(p), {
       log: (m, lvl) => log(`${pcode(p)} : ${m}`, lvl || 'warn'),
@@ -1234,9 +1235,9 @@ async function afterLaunch(id, pages, geo) {
         const already = vintedRateLimit.get(id) || 0;
         vintedRateLimit.set(id, Date.now() + RATE_COOLDOWN_MS);
         if (already > Date.now()) return; // cooldown déjà en cours, on ne refait pas l'arrêt
-        log(`${pcode(p)} : ⛔ rate-limit Vinted confirmé${reseau ? ' (HTTP 429)' : ''} — DotB stoppé, pause 2 h · ${url.slice(0, 120)}`, 'error');
+        log(`${pcode(p)} : ⛔ rate-limit Vinted confirmé${reseau ? ' (HTTP 429)' : ''} — DotB stoppé, pause 10 min · ${url.slice(0, 120)}`, 'error');
         await stopDotbAuto(id).catch(() => {});
-        try { notify('Vinted rate-limit', `${pcode(p)} ${p.name} : Vinted a bloqué l'accès pour cet ordinateur. DotB stoppé, pause de 2 h.${extrait ? '\n« ' + extrait + ' »' : ''}`); } catch {}
+        try { notify('Vinted rate-limit', `${pcode(p)} ${p.name} : Vinted a bloqué l'accès pour cet ordinateur. DotB stoppé, pause de 10 min.${extrait ? '\n« ' + extrait + ' »' : ''}`); } catch {}
       },
     }).start();
     vintedWatches.set(id, vw);
