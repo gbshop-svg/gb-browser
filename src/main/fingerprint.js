@@ -15,7 +15,12 @@
 //  - Nouveau getUserAgentClientHintArgs() exporté → index.js ajoute --disable-features=UserAgentClientHint
 //    aux args Brave, Brave arrête d'envoyer les headers Sec-CH-UA Brave au serveur
 //  - platformVersion forcé à "15.0.0" (Win 11) au lieu de "12.0.0" bidon vu dans le rapport.
-// Fixes : masquage navigator.brave, override userAgentData cohérent, cores TOUJOURS pair, résolutions Windows élargies.
+// v8 (01/01 02h40, Raphaël, après batterie complète de tests fingerprint : CreepJS, BrowserLeaks, Pixelscan,
+// Iphey MX 90, Fingerprint-scan 100/100 bot) : trois nouveaux fixes ciblant des flags résiduels :
+//  - Battery API : 100% charging sur tous les profils = pattern de bot → valeurs réalistes stables par seed
+//    (niveau entre 35-94%, 2/3 en charge, chargingTime/dischargingTime réalistes).
+//  - Error.stack nettoyé : traces internes (inspector, __ccr, runtime.functionObject) qui révèlent CDP.
+//  - platformVersion re-confirmé à 15.0.0 (Fingerprint-scan voyait encore 12.0.0 sur certains cas).
 const crypto = require('crypto');
 
 const pick = (arr, rnd) => arr[Math.floor(rnd() * arr.length)];
@@ -112,7 +117,7 @@ function generate(seed, real) {
     const fits = MAC_MODELS.filter((m) => m.cores <= maxCores);
     const m = pick(fits.length ? fits : MAC_MODELS, rnd);
     return {
-      v: 6,
+      v: 8,
       mac: true,
       screen: { width: m.w, height: m.h, availHeight: m.h - 25 }, // barre de menu macOS ~25 px, Dock caché
       gpu: {
@@ -137,7 +142,7 @@ function generate(seed, real) {
   const cores = coresPool.length ? pick(coresPool, rnd) : 4;
   const memory = pick([4, 8, 8, 8], rnd);
   return {
-    v: 7,
+    v: 8,
     screen: { width: w, height: h, availHeight: h - 40 },
     gpu: { vendor: `Google Inc. (${VENDOR_NAME[vendor]})`, renderer: `ANGLE (${VENDOR_NAME[vendor]}, ${renderer} Direct3D11 vs_5_0 ps_5_0, D3D11)` },
     cores,
@@ -149,6 +154,8 @@ function generate(seed, real) {
     uaBitness: '64',
   };
 }
+
+// v8 — Bump version Mac aussi (pour que le Worker et le Main voient la même v).
 
 // v7 : args Chromium à ajouter au spawn de Brave pour qu'il n'envoie plus les headers Sec-CH-UA
 // révélant "Brave" au serveur (vu sur fingerprint-scan.com → Bot Score 100/100).
@@ -328,6 +335,60 @@ function injectionScript(fp, { rtcRelay = true } = {}) {
   // HARDWARE (écran, GPU, cœurs, mémoire via les Mac virtuels ci-dessus) pour différencier les profils.
   // Le TCP/VPN detection (3 autres signaux) ne peut PAS être corrigé côté navigateur — vient du proxy réseau.
   // Si tu veux ré-activer le noise un jour : regarde fingerprint.js.bak-avant-formol-2312
+
+  // v8 (01/01) — Battery API : 100% charging sur tous les tests = pattern de bot.
+  // On spoof un BatteryManager qui renvoie des valeurs réalistes STABLES par profil (basées sur cfg.noise).
+  // 2/3 des profils "en charge" (cas typique PC de bureau), niveau 35-94% (jamais pile 100% ni pile 0%).
+  if (cfg && cfg.noise && self.navigator && typeof self.navigator.getBattery === 'function') {
+    try {
+      const seed = cfg.noise;
+      const level = Math.round((0.35 + ((seed % 60) / 100)) * 100) / 100; // 0.35 → 0.94
+      const charging = (seed % 3) !== 0; // 2/3 chargeant
+      const chargingTime = charging ? (1800 + (seed % 3600)) : Infinity; // 30 min à 1 h 30
+      const dischargingTime = charging ? Infinity : (9000 + (seed % 18000)); // 2 h 30 à 7 h 30
+      const fake = Object.freeze({
+        level, charging, chargingTime, dischargingTime,
+        addEventListener() {}, removeEventListener() {}, dispatchEvent() { return false; },
+        onchargingchange: null, onchargingtimechange: null, ondischargingtimechange: null, onlevelchange: null,
+      });
+      const navProto2 = self.Navigator && self.Navigator.prototype;
+      if (navProto2) {
+        const d = Object.getOwnPropertyDescriptor(navProto2, 'getBattery');
+        if (d && d.value) {
+          const p = wrap(d.value, 'getBattery', () => Promise.resolve(fake));
+          Object.defineProperty(navProto2, 'getBattery', { ...d, value: p });
+        }
+      }
+    } catch {}
+  }
+
+  // v8 (01/01) — Masquage CDP via nettoyage Error.stack.
+  // Iphey (hasCDP: true) et Fingerprint-scan (CDP Check Iframe: true) détectent que Brave est piloté
+  // par Chrome DevTools Protocol. Une des méthodes connues : inspecter les stack traces d'Error pour
+  // y trouver des frames internes (runtime.functionObject, __ccr, inspector…). On wrap Error pour que
+  // chaque e.stack neuve passe par un filtre qui retire ces frames suspectes.
+  try {
+    const OrigError = self.Error;
+    const CDP_FRAME = /\\n\\s*at\\s+.*(runtime\\.functionObject|\\b__ccr\\b|\\binspector\\b|\\bpupp(eteer)?\\b|\\bplaywright\\b).*/gi;
+    const clean = (s) => typeof s === 'string' ? s.replace(CDP_FRAME, '') : s;
+    const EProxy = new Proxy(OrigError, {
+      construct(t, args, nt) {
+        const e = Reflect.construct(t, args, nt === EProxy ? t : nt);
+        try { const s = e.stack; if (typeof s === 'string') Object.defineProperty(e, 'stack', { value: clean(s), writable: true, configurable: true }); } catch {}
+        return e;
+      },
+      apply(t, thisArg, args) {
+        const e = Reflect.apply(t, thisArg, args);
+        try { const s = e.stack; if (typeof s === 'string') Object.defineProperty(e, 'stack', { value: clean(s), writable: true, configurable: true }); } catch {}
+        return e;
+      },
+    });
+    names.set(EProxy, 'function Error() { [native code] }');
+    self.Error = EProxy;
+    // On ne touche PAS Error.prototype ni la chaîne des TypeError/RangeError/… pour ne pas casser
+    // la détection d'erreurs natives. Seul new Error() explicite passe par le Proxy.
+  } catch {}
+
   // WebRTC « relais uniquement » : aucune adresse IP (locale ou publique) n'est jamais collectée
   if (${rtcRelay ? 'true' : 'false'} && self.RTCPeerConnection) {
     const Orig = self.RTCPeerConnection;
